@@ -33,10 +33,10 @@ python scripts/package_artifacts.py --dir ./artifacts/v1.0.0 --version v1.0.0
    - **Default encryption:** SSE-S3 (AES-256)
 3. Upload `v1.0.0` artifacts:
 ```bash
-aws s3 sync ./artifacts/v1.0.0/ s3://loan-approval-ml-2store-artifacts/models/v1.0.0/ --region ap-southeast-1
-aws s3 ls s3://loan-approval-ml-2store-artifacts/models/v1.0.0/
+aws s3 sync ./artifacts/v1.0.0/ s3://<YOUR_S3_BUCKET>/models/v1.0.0/ --region ap-southeast-1
+aws s3 ls s3://<YOUR_S3_BUCKET>/models/v1.0.0/
 ```
-- [ ] Confirmed all 4 files exist in `s3://loan-approval-ml-2store-artifacts/models/v1.0.0/` (`loan_pipeline.joblib`, `feature_order.json`, `metrics.json`, `manifest.json`)
+- [ ] Confirmed all 4 files exist in `s3://<YOUR_S3_BUCKET>/models/v1.0.0/` (`loan_pipeline.joblib`, `feature_order.json`, `metrics.json`, `manifest.json`)
 
 ---
 
@@ -47,8 +47,8 @@ aws ecr create-repository --repository-name loan-ml-service --region ap-southeas
 aws ecr create-repository --repository-name loan-backend-api --region ap-southeast-1
 ```
 Record your registry URI:
-- **AWS Account ID:** `241677373000`
-- **ECR Registry URI:** `241677373000.dkr.ecr.ap-southeast-1.amazonaws.com`
+- **AWS Account ID:** `<AWS_ACCOUNT_ID>`
+- **ECR Registry URI:** `<AWS_ACCOUNT_ID>.dkr.ecr.ap-southeast-1.amazonaws.com`
 
 *(Optional cost hygiene)*: In each ECR repo → **Lifecycle Policy**, expire untagged images after 1 day and keep only the last `5` tagged images.
 - [ ] Both ECR repositories created
@@ -65,7 +65,7 @@ Record your registry URI:
       "Sid": "S3ListModelsPrefix",
       "Effect": "Allow",
       "Action": ["s3:ListBucket"],
-      "Resource": "arn:aws:s3:::loan-approval-ml-2store-artifacts",
+      "Resource": "arn:aws:s3:::<YOUR_S3_BUCKET>",
       "Condition": {
         "StringLike": { "s3:prefix": ["models/*"] }
       }
@@ -74,7 +74,7 @@ Record your registry URI:
       "Sid": "S3ReadModelArtifacts",
       "Effect": "Allow",
       "Action": ["s3:GetObject"],
-      "Resource": "arn:aws:s3:::loan-approval-ml-2store-artifacts/models/*"
+      "Resource": "arn:aws:s3:::<YOUR_S3_BUCKET>/models/*"
     }
   ]
 }
@@ -139,7 +139,7 @@ mkdir -p ~/loan-approval/infra/nginx
 ```
 Log out and SSH back in (`exit`, then reconnect) so the `docker` group applies, then verify IAM Instance Profile access:
 ```bash
-aws s3 ls s3://loan-approval-ml-2store-artifacts/models/v1.0.0/
+aws s3 ls s3://<YOUR_S3_BUCKET>/models/v1.0.0/
 docker compose version
 ```
 - [ ] Both commands succeeded with zero `~/.aws/credentials` file on EC2
@@ -178,12 +178,12 @@ Restrict file permissions after creating it: `chmod 600 ~/loan-approval/infra/.e
 # === Deployment & Registry ===
 ENVIRONMENT=production
 AWS_REGION=ap-southeast-1
-ECR_REGISTRY=241677373000.dkr.ecr.ap-southeast-1.amazonaws.com
+ECR_REGISTRY=<AWS_ACCOUNT_ID>.dkr.ecr.ap-southeast-1.amazonaws.com
 IMAGE_TAG=latest
 
 # === Model Registry (S3 via EC2 IAM Role) ===
 ARTIFACT_SOURCE=s3
-S3_BUCKET=loan-approval-ml-2store-artifacts
+S3_BUCKET=<YOUR_S3_BUCKET>
 MODEL_VERSION=v1.0.0
 MODEL_CACHE_DIR=/tmp/model_cache
 VERIFY_CHECKSUM=true
@@ -234,7 +234,7 @@ Go to **GitHub Repo → Settings → Secrets and variables → Actions → New r
 | `AWS_REGION` | `ap-southeast-1` |
 | `AWS_ACCESS_KEY_ID` | IAM deploy user key (ECR push permission only) |
 | `AWS_SECRET_ACCESS_KEY` | IAM deploy user secret |
-| `ECR_REGISTRY` | `241677373000.dkr.ecr.ap-southeast-1.amazonaws.com` |
+| `ECR_REGISTRY` | `<AWS_ACCOUNT_ID>.dkr.ecr.ap-southeast-1.amazonaws.com` |
 | `EC2_HOST` | `<EC2_ELASTIC_IP>` |
 | `EC2_USER` | `ubuntu` |
 | `EC2_SSH_KEY` | Full contents of `loan-approval.pem` |
@@ -258,7 +258,7 @@ Import `postman/loan_approval.collection.json` and `postman/ec2.environment.json
 ### 1. First Deploy on EC2
 ```bash
 cd ~/loan-approval/infra
-aws ecr get-login-password --region ap-southeast-1 | docker login --username AWS --password-stdin 241677373000.dkr.ecr.ap-southeast-1.amazonaws.com
+aws ecr get-login-password --region ap-southeast-1 | docker login --username AWS --password-stdin <AWS_ACCOUNT_ID>.dkr.ecr.ap-southeast-1.amazonaws.com
 docker compose pull
 docker compose up -d
 docker compose ps

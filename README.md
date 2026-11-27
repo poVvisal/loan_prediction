@@ -164,7 +164,7 @@ k6 run -e BASE_URL=http://localhost -e API_KEY=<YOUR_API_KEY> tests/load_test.js
 
 ### 1. Provision AWS Resources
 
-1. **S3 Bucket**: Create a private S3 bucket (e.g., `loan-approval-ml-2store-artifacts`) for versioned model artifacts.
+1. **S3 Bucket**: Create a private S3 bucket (e.g., `<YOUR_S3_BUCKET>`) for versioned model artifacts.
 2. **ECR Repositories**: Create two private ECR repositories (`loan-ml-service` and `loan-backend-api`).
 3. **EC2 IAM Instance Profile**: Attach an IAM role to the EC2 instance with:
    - `s3:GetObject` / `s3:ListBucket` on `arn:aws:s3:::<bucket>/models/*`
