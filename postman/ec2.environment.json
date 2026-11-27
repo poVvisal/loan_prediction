@@ -1,0 +1,25 @@
+{
+  "id": "b7e3c8d1-9f2a-4c6e-8a1b-5f4e3d2c1b0a",
+  "name": "Loan Approval - EC2 Production",
+  "values": [
+    {
+      "key": "base_url",
+      "value": "http://CHANGE_ME_EC2_PUBLIC_IP",
+      "type": "default",
+      "enabled": true
+    },
+    {
+      "key": "api_key",
+      "value": "CHANGE_ME_API_KEY",
+      "type": "secret",
+      "enabled": true
+    },
+    {
+      "key": "prediction_id",
+      "value": "",
+      "type": "default",
+      "enabled": true
+    }
+  ],
+  "_postman_variable_scope": "environment"
+}
