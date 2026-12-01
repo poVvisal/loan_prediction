@@ -1,16 +1,20 @@
 @echo off
-setlocal
+setlocal enabledelayedexpansion
 
 set "DEFAULT_NB=loan_approval_model.ipynb"
+set "NON_INTERACTIVE=0"
 
-if "%~1"=="" goto :menu
-set "CMD=%~1"
-set "FILE=%~2"
-if "%FILE%"=="" set "FILE=%DEFAULT_NB%"
-goto :dispatch
+if not "%~1"=="" (
+    set "NON_INTERACTIVE=1"
+    set "CMD=%~1"
+    set "FILE=%~2"
+    if "!FILE!"=="" set "FILE=%DEFAULT_NB%"
+    goto :dispatch
+)
 
 :menu
 set "FILE=%DEFAULT_NB%"
+set "CMD="
 echo.
 echo === NBConvert + Jupytext [%FILE%] ===
 echo [1] clean  - Clear outputs (save AI quota)
@@ -29,39 +33,67 @@ if "%CHOICE%"=="4" set "CMD=run"
 if "%CHOICE%"=="5" set "CMD=html"
 if "%CHOICE%"=="6" set "CMD=py"
 if "%CHOICE%"=="0" exit /b 0
+if not defined CMD (
+    echo [ERROR] Invalid selection: "%CHOICE%"
+    goto :menu
+)
 
 :dispatch
+if not exist "%FILE%" (
+    echo [ERROR] Notebook not found: "%FILE%"
+    goto :fail
+)
+
 if /i "%CMD%"=="clean" (
     jupyter nbconvert --clear-output --inplace "%FILE%"
-    goto :done
-)
-if /i "%CMD%"=="pair" (
-    jupytext --set-formats ipynb,py:percent "%FILE%"
-    goto :done
-)
-if /i "%CMD%"=="sync" (
-    jupytext --sync "%FILE%"
-    goto :done
-)
-if /i "%CMD%"=="run" (
-    jupytext --sync "%FILE%" && jupyter nbconvert --to notebook --execute --inplace "%FILE%"
-    goto :done
-)
-if /i "%CMD%"=="html" (
-    jupyter nbconvert --to html "%FILE%"
-    goto :done
-)
-if /i "%CMD%"=="py" (
-    jupyter nbconvert --to script "%FILE%"
+    if errorlevel 1 goto :fail
     goto :done
 )
 
-echo Unknown command: %CMD%
+if /i "%CMD%"=="pair" (
+    jupytext --set-formats ipynb,py:percent "%FILE%"
+    if errorlevel 1 goto :fail
+    goto :done
+)
+
+if /i "%CMD%"=="sync" (
+    jupytext --sync "%FILE%"
+    if errorlevel 1 goto :fail
+    goto :done
+)
+
+if /i "%CMD%"=="run" (
+    jupytext --sync "%FILE%"
+    if errorlevel 1 goto :fail
+    jupyter nbconvert --to notebook --execute --inplace "%FILE%"
+    if errorlevel 1 goto :fail
+    goto :done
+)
+
+if /i "%CMD%"=="html" (
+    jupyter nbconvert --to html "%FILE%"
+    if errorlevel 1 goto :fail
+    goto :done
+)
+
+if /i "%CMD%"=="py" (
+    jupyter nbconvert --to script "%FILE%"
+    if errorlevel 1 goto :fail
+    goto :done
+)
+
+echo [ERROR] Unknown command: "%CMD%"
 echo Usage: .\nb.bat [clean^|pair^|sync^|run^|html^|py] [notebook.ipynb]
-if "%~1"=="" pause
-exit /b 1
+goto :fail
 
 :done
 echo.
 echo [OK] Finished %CMD% on %FILE%
-if "%~1"=="" pause
+if "%NON_INTERACTIVE%"=="0" pause
+exit /b 0
+
+:fail
+echo.
+echo [FAILED] Command "%CMD%" on "%FILE%" exited with an error.
+if "%NON_INTERACTIVE%"=="0" pause
+exit /b 1

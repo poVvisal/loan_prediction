@@ -8,12 +8,12 @@
 #       format_version: '1.3'
 #       jupytext_version: 1.19.7
 #   kernelspec:
-#     display_name: Python 3
+#     display_name: base
 #     language: python
 #     name: python3
 # ---
 
-# %% [markdown]
+# %% [markdown] id="27c0d306"
 # # Loan Approval Prediction: End-to-End Machine Learning Project
 #
 # **CLD 375: Cloud Machine Learning Foundation and Data Engineering** · Fall 2026  
@@ -26,7 +26,7 @@
 # 1. [Overview & Setup](#1-overview--setup)
 # 2. [Data Audit & Cleaning](#2-data-audit--cleaning)
 # 3. [Exploratory Data Analysis](#3-exploratory-data-analysis)
-# 4. [Preprocessing Pipeline & Split](#4-preprocessing-pipeline--split)
+# 4. [Preprocessing Pipeline, Split & 50/50 Random Undersampling](#4-preprocessing-pipeline-split--5050-random-undersampling)
 # 5. [Model Selection & Benchmarking](#5-model-selection--benchmarking)
 # 6. [Hyperparameter Tuning & Stacking](#6-hyperparameter-tuning--stacking)
 # 7. [Test Evaluation & Error Analysis](#7-test-evaluation--error-analysis)
@@ -34,7 +34,7 @@
 #
 # ---
 
-# %% [markdown]
+# %% [markdown] id="ecf3e461"
 # ## 1. Overview & Setup
 #
 # ### Problem Statement
@@ -44,15 +44,15 @@
 # `loan_approval_dataset.csv` (Kaggle, 4,269 applications, 12 features + 1 binary target) fits retail credit-risk classification well because it spans the key underwriting dimensions used in lending: credit history (`cibil_score`), annual income, requested loan size and duration, dependents, employment and education status, and four collateral asset categories. Its realistic approval balance (62.2% approved, 37.8% rejected) and clean tabular structure map directly to a JSON REST API contract.
 #
 # ### Executive Summary
-# - **Data & Preprocessing:** 4,269 applications and 11 predictive features (`loan_id` removed) processed inside a leak-free scikit-learn `ColumnTransformer` combining median/most-frequent imputation, binary one-hot encoding, and standard scaling.
-# - **Modeling Workflow:** 5-fold stratified cross-validation across a majority-class baseline and 6 candidate classifiers → `GridSearchCV` tuning of the top 3 models (`Gradient Boosting`, `Random Forest`, `Decision Tree`) → **stacking meta-classifier** with a `LogisticRegression` meta-learner.
-# - **Headline Performance:** On the held-out 854-application test set, the stacking ensemble achieves **98.71% accuracy**, **0.9897 F1**, **0.9989 ROC-AUC**, and **0.9993 PR-AUC** (11 total errors: 8 false positives, 3 false negatives), outperforming every individually tuned base model.
-# - **Deployment:** Exported as a single self-contained `joblib` `Pipeline` (`loan_pipeline.joblib`, 3.79 MB) for FastAPI inference on **AWS EC2**.
+# - **Data & Balanced Training:** 4,269 applications and 11 predictive features (`loan_id` removed) split 80/20 stratified into 3,415 training rows and 854 untouched real-prior test rows (`62.18%` approved / `37.82%` rejected). Inside training only, **random undersampling** balances the majority (`Approved`) class to an exact **50/50 split** (`2,580` real training rows: `1,290` Approved / `1,290` Rejected), processed inside a leak-free scikit-learn `ColumnTransformer` (imputation, binary one-hot encoding, standard scaling).
+# - **Modeling Workflow:** Leak-free 5-fold cross-validation (`BalancedStratifiedKFold`: 50/50 training folds, untouched 62.2/37.8 validation folds) across a stratified 50/50 baseline and 6 candidate classifiers → `GridSearchCV` tuning of the top 3 models (`Decision Tree`, `Gradient Boosting`, `Random Forest`) refitted strictly on 50/50 data → **stacking meta-classifier** with a `LogisticRegression` meta-learner.
+# - **Headline Performance:** On the untouched 854-application real-prior test set, the balanced stacking ensemble achieves **98.13% accuracy**, **0.9868 precision**, **0.9831 recall**, **0.9849 F1**, **0.9987 ROC-AUC**, and **0.9992 PR-AUC** (16 total errors: **7 false positives**, **9 false negatives**), placing **#1 on 5-fold CV** (`0.9829 F1`, `0.9975 ROC-AUC`), cutting False Positives from 8 to 7 (`FPR` `2.48%` → `2.17%`), and balancing FPR/FNR relative to the 62/37 baseline.
+# - **Deployment:** Exported as a single pure scikit-learn `joblib` `Pipeline` (`loan_pipeline.joblib`, `1.87 MB`, zero `imbalanced-learn` runtime dependency) for FastAPI inference on **AWS EC2**.
 #
 # ### Configuration & Environment Setup
-# All constants, directory paths, visual helpers, and dataset loading live in this cell for end-to-end reproducibility. The dataset is fetched directly from the public Kaggle source (`architsharma01/loan-approval-prediction-dataset`) via `kagglehub`.
+# All constants, directory paths, visual helpers, and dataset loading live in this cell for end-to-end reproducibility. The loader prefers a local `loan_approval_dataset.csv` next to the notebook (or via the `LOAN_CSV` environment variable) and falls back to fetching the public Kaggle dataset (`architsharma01/loan-approval-prediction-dataset`) via `kagglehub`.
 
-# %%
+# %% colab={"base_uri": "https://localhost:8080/"} executionInfo={"elapsed": 13522, "status": "ok", "timestamp": 1795672904921, "user": {"displayName": "Visal Pov", "userId": "03683547320682918581"}, "user_tz": -420} id="18743165" outputId="39a28d30-dfd4-4f60-cf62-9956fe159996"
 from pathlib import Path
 import json
 import os
@@ -60,7 +60,6 @@ import sys
 import time
 import warnings
 
-import kagglehub
 import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
@@ -210,42 +209,31 @@ MODEL_DIR = DATA_DIR / "model"
 IMAGE_DIR.mkdir(exist_ok=True)
 MODEL_DIR.mkdir(exist_ok=True)
 
-# Fetch public Kaggle dataset
-dataset_dir = Path(kagglehub.dataset_download("architsharma01/loan-approval-prediction-dataset"))
-print("Path to dataset files:", dataset_dir)
-DATA_PATH = (
-    dataset_dir / CSV_NAME
-    if (dataset_dir / CSV_NAME).exists()
-    else next(dataset_dir.glob("*.csv"))
-)
+# Resolve dataset path: prefer local CSV (env var or workspace), fall back to KaggleHub
+def resolve_dataset_path() -> Path:
+    env_csv = os.environ.get("LOAN_CSV")
+    for candidate in filter(None, [Path(env_csv) if env_csv else None, DATA_DIR / CSV_NAME, Path(CSV_NAME)]):
+        if candidate.is_file():
+            return candidate.resolve()
+    import kagglehub
 
-# Optional local / Google Drive loader (unused when fetching from Kaggle)
-# def find_csv() -> Path:
-#     env = os.environ.get("LOAN_CSV")
-#     for p in filter(None, [Path(env) if env else None, DATA_DIR / CSV_NAME, Path(CSV_NAME)]):
-#         if p.exists():
-#             return p
-#     try:
-#         from google.colab import drive, files
-#         drive.mount("/content/drive")
-#         p = Path("/content/drive/MyDrive") / CSV_NAME
-#         if p.exists():
-#             return p
-#         print("CSV not found; please upload", CSV_NAME)
-#         files.upload()
-#         return Path(CSV_NAME)
-#     except ImportError:
-#         raise FileNotFoundError(
-#             f"Place '{CSV_NAME}' next to the notebook, or set the LOAN_CSV env var."
-#         )
-# DATA_PATH = find_csv()
+    dataset_dir = Path(kagglehub.dataset_download("architsharma01/loan-approval-prediction-dataset"))
+    print("Path to KaggleHub dataset files:", dataset_dir)
+    return (
+        dataset_dir / CSV_NAME
+        if (dataset_dir / CSV_NAME).exists()
+        else next(dataset_dir.glob("*.csv"))
+    )
+
+
+DATA_PATH = resolve_dataset_path()
 
 print(f"Data path  : {DATA_PATH}")
 print(f"Image dir  : {IMAGE_DIR}")
 print(f"Model dir  : {MODEL_DIR}")
 print(f"Python {sys.version.split()[0]} | scikit-learn {sklearn.__version__} | pandas {pd.__version__} | numpy {np.__version__}")
 
-# %% [markdown]
+# %% [markdown] id="3da20d74"
 # ---
 #
 # ## 2. Data Audit & Cleaning
@@ -258,12 +246,12 @@ print(f"Python {sys.version.split()[0]} | scikit-learn {sklearn.__version__} | p
 # 4. **Identifier removal and binary target encoding:** Drop `loan_id` (a sequential row index with no predictive meaning) and map `loan_status` (`Approved` → `1`, `Rejected` → `0`).
 # 5. **IQR outlier audit:** Inspect numeric tails statistically and visually to distinguish legitimate high-net-worth applicants from corrupted entries.
 
-# %%
+# %% colab={"base_uri": "https://localhost:8080/", "height": 306} executionInfo={"elapsed": 352, "status": "ok", "timestamp": 1795672905288, "user": {"displayName": "Visal Pov", "userId": "03683547320682918581"}, "user_tz": -420} id="W9c_8Ukkujtk" outputId="6dbc20ca-7b42-49a0-dc8f-3141021407f4"
 df = pd.read_csv(DATA_PATH)
 print("Loaded:", DATA_PATH, "| raw shape:", df.shape)
 display(style_table(df.head(), caption="Raw Dataset Preview (First 5 Applications)", precision=0))
 
-# %%
+# %% colab={"base_uri": "https://localhost:8080/", "height": 803} executionInfo={"elapsed": 86, "status": "ok", "timestamp": 1795672905378, "user": {"displayName": "Visal Pov", "userId": "03683547320682918581"}, "user_tz": -420} id="0eb29c7d" outputId="348cf28b-931b-4b09-b2a9-ef47e567ef78"
 # Strip whitespace from column names and string columns
 df.columns = df.columns.str.strip()
 for col in df.select_dtypes(include=["object", "string"]).columns:
@@ -290,7 +278,7 @@ column_details["Unique values"] = df.nunique()
 column_details["Example"]       = df.iloc[0]
 display(style_table(column_details, caption="Dataset Schema & Completeness Audit", precision=0))
 
-# %%
+# %% colab={"base_uri": "https://localhost:8080/"} executionInfo={"elapsed": 19, "status": "ok", "timestamp": 1795672905402, "user": {"displayName": "Visal Pov", "userId": "03683547320682918581"}, "user_tz": -420} id="e4becf66" outputId="d9824aba-c0dc-4209-de7b-abe9fa36613a"
 # Audit missing values, duplicate profiles, category levels, and negative numeric values
 print("Total missing values             :", int(df.isna().sum().sum()))
 print("Duplicate rows (ignoring loan_id):", int(df.drop(columns="loan_id").duplicated().sum()))
@@ -318,14 +306,14 @@ df["loan_status"] = df["loan_status"].map({"Approved": 1, "Rejected": 0})
 assert df["loan_status"].notna().all(), "Unexpected values found in loan_status"
 print("\nCleaned shape:", df.shape)
 
-# %%
+# %% colab={"base_uri": "https://localhost:8080/", "height": 405} executionInfo={"elapsed": 35, "status": "ok", "timestamp": 1795672905438, "user": {"displayName": "Visal Pov", "userId": "03683547320682918581"}, "user_tz": -420} id="b2a6bac4" outputId="1e1b8a86-386f-496a-b74e-aaf80c2b39ed"
 display(style_table(
     df.describe().T.round(1),
     caption="Summary Statistics After Deterministic Cleaning",
     precision=1,
 ))
 
-# %% [markdown]
+# %% [markdown] id="f5876bd7"
 # **Data Audit Findings:**
 # - **Completeness & Uniqueness:** The dataset contains **4,269 complete rows** with **0 missing values** and **0 duplicate profiles**, eliminating any risk of identical applicants appearing in both train and test splits.
 # - **Domain Violation Corrected:** Exactly **28 applications** (0.66% of the dataset) contained negative `residential_assets_value` entries down to `-100,000`. Because physical property valuation cannot be negative, flooring all four asset columns at `0` resolves these recording anomalies without discarding otherwise valid applications.
@@ -339,7 +327,7 @@ display(style_table(
 #
 # Observations outside $[\text{Lower Fence},\ \text{Upper Fence}]$ are flagged for visual inspection using box plots so we can distinguish genuine high-wealth profiles from data corruption.
 
-# %%
+# %% colab={"base_uri": "https://localhost:8080/", "height": 387} executionInfo={"elapsed": 99, "status": "ok", "timestamp": 1795672905540, "user": {"displayName": "Visal Pov", "userId": "03683547320682918581"}, "user_tz": -420} id="bf0775fa" outputId="5b349f67-3f21-4d3f-8128-421d0cc44e0c"
 num_check = ["no_of_dependents", "income_annum", "loan_amount", "loan_term", "cibil_score"] + asset_cols
 
 rows = []
@@ -366,13 +354,13 @@ display(style_table(
     cmap="Oranges",
 ))
 
-# %%
+# %% colab={"base_uri": "https://localhost:8080/"} executionInfo={"elapsed": 67, "status": "ok", "timestamp": 1795672905610, "user": {"displayName": "Visal Pov", "userId": "03683547320682918581"}, "user_tz": -420} id="efc1a16a" outputId="12f39dea-12be-40a0-dd3c-5688b80f711d"
 print("CIBIL score range:", df["cibil_score"].min(), "-", df["cibil_score"].max(),
       "(valid range: 300-900)")
 print("loan_term values :", sorted(int(v) for v in df["loan_term"].unique()))
 print("dependents values:", sorted(int(v) for v in df["no_of_dependents"].unique()))
 
-# %%
+# %% colab={"base_uri": "https://localhost:8080/", "height": 548} executionInfo={"elapsed": 4959, "status": "ok", "timestamp": 1795672910568, "user": {"displayName": "Visal Pov", "userId": "03683547320682918581"}, "user_tz": -420} id="6d98cfee" outputId="da206ff3-51d5-43be-ef2a-c504db83a054"
 fig, axes = plt.subplots(3, 3, figsize=(15, 10))
 box_colors = sns.color_palette("crest", n_colors=len(num_check))
 for ax, c, col in zip(axes.ravel(), num_check, box_colors):
@@ -390,7 +378,7 @@ plt.tight_layout()
 plt.savefig(IMAGE_DIR / "01_outlier_boxplots.png", dpi=150, bbox_inches="tight")
 plt.show()
 
-# %% [markdown]
+# %% [markdown] id="ccb8a472"
 # **Outlier Decision (Retain All Genuine Extremes):**
 # - Only three asset features contain IQR-flagged upper-tail values, all representing a very small fraction of records: `residential_assets_value` (**52 rows, 1.22%**, max `29.1M` vs. upper fence `24.95M`), `commercial_assets_value` (**37 rows, 0.87%**, max `19.4M` vs. upper fence `17.05M`), and `bank_asset_value` (**5 rows, 0.12%**, max `14.7M` vs. upper fence `14.30M`).
 # - Every bounded domain feature sits strictly within expected bounds: `cibil_score` spans `300–900`, `loan_term` uses clean 2-year increments from `2` to `20`, and `no_of_dependents` spans `0–5`.
@@ -409,7 +397,7 @@ plt.show()
 #
 # ### 3.1 Class Balance and Credit Score Separation
 
-# %%
+# %% colab={"base_uri": "https://localhost:8080/", "height": 304} executionInfo={"elapsed": 3746, "status": "ok", "timestamp": 1795672914318, "user": {"displayName": "Visal Pov", "userId": "03683547320682918581"}, "user_tz": -420} id="00325c7e" outputId="d1a48bb0-a4a6-4caa-c65e-07f7bad5a065"
 status_name = df["loan_status"].map({1: "Approved", 0: "Rejected"})
 counts = status_name.value_counts().reindex(["Approved", "Rejected"])
 
@@ -448,7 +436,7 @@ plt.tight_layout()
 plt.savefig(IMAGE_DIR / "02_class_balance_cibil.png", dpi=150, bbox_inches="tight")
 plt.show()
 
-# %% [markdown]
+# %% [markdown] id="1781bd22"
 # **Findings & Insights (Class Balance and Credit Threshold):**
 # - **Moderate Class Imbalance:** Out of 4,269 applications, **2,656 (62.2%)** are `Approved` and **1,613 (37.8%)** are `Rejected`. Because a trivial majority-class predictor already achieves 62.2% accuracy, raw accuracy alone is insufficient; we therefore stratify every split and prioritize **F1-score**, **ROC-AUC**, and **PR-AUC** during evaluation.
 # - **Dominant Non-Linear Credit Cutoff:** The CIBIL distribution exhibits a striking regime shift near **`cibil_score = 550`**. Across the dataset, applicants with `cibil_score >= 550` ($n = 2,484$) achieve a **99.5% approval rate**, whereas applicants with `cibil_score < 550` ($n = 1,785$) are approved only **10.4%** of the time. This steep step-function boundary strongly favors decision-tree and ensemble models over purely linear classifiers.
@@ -462,7 +450,7 @@ plt.show()
 #
 # Values near $\pm 1$ indicate strong linear dependence (potential multicollinearity among predictors), whereas values near $0$ indicate the absence of a linear trend (though strong non-linear or interaction effects may still exist).
 
-# %%
+# %% colab={"base_uri": "https://localhost:8080/", "height": 701} executionInfo={"elapsed": 2436, "status": "ok", "timestamp": 1795672916748, "user": {"displayName": "Visal Pov", "userId": "03683547320682918581"}, "user_tz": -420} id="bae6a2b9" outputId="301b7914-bcdf-4d2b-99b4-0000aca6e86f"
 corr = df.corr(numeric_only=True)
 mask = np.triu(np.ones_like(corr, dtype=bool))
 
@@ -477,7 +465,7 @@ plt.tight_layout()
 plt.savefig(IMAGE_DIR / "03_correlation_heatmap.png", dpi=150, bbox_inches="tight")
 plt.show()
 
-# %% [markdown]
+# %% [markdown] id="b9176dc4"
 # **Findings & Insights (Correlation & Multicollinearity):**
 # - **Strong Target Correlations:** Only two features exhibit notable linear correlation with `loan_status`: `cibil_score` ($r = +0.77$) and `loan_term` ($r = -0.11$). All income and asset variables show near-zero standalone linear correlation ($|r| \le 0.02$).
 # - **Wealth & Borrowing Collinearity Block:** `income_annum` is tightly correlated with `luxury_assets_value` ($r = 0.93$), `loan_amount` ($r = 0.93$), and `bank_asset_value` ($r = 0.85$), and `loan_amount` is likewise correlated with `luxury_assets_value` ($r = 0.86$). This reflects realistic lending economics: higher-income applicants request larger loans and accumulate greater assets proportionally.
@@ -485,7 +473,7 @@ plt.show()
 #
 # ### 3.3 Categorical Features and Loan Term
 
-# %%
+# %% colab={"base_uri": "https://localhost:8080/", "height": 236} executionInfo={"elapsed": 6, "status": "ok", "timestamp": 1795672916758, "user": {"displayName": "Visal Pov", "userId": "03683547320682918581"}, "user_tz": -420} id="7bce154c" outputId="d210c5dd-448f-4a0a-cc61-8633f775e631"
 term_rate    = df.groupby("loan_term")["loan_status"].mean()
 overall_rate = df["loan_status"].mean()
 
@@ -503,7 +491,7 @@ display(style_table(
     cmap="Greens",
 ))
 
-# %%
+# %% colab={"base_uri": "https://localhost:8080/", "height": 374} executionInfo={"elapsed": 729, "status": "ok", "timestamp": 1795672917489, "user": {"displayName": "Visal Pov", "userId": "03683547320682918581"}, "user_tz": -420} id="e0a38e00" outputId="9f578f5c-3c73-43da-90bf-7cb5691984e5"
 x_pos = np.arange(len(term_rate))
 bar_colors = [PALETTE_APPROVED if v >= overall_rate else PALETTE_PRIMARY for v in term_rate.values]
 
@@ -537,7 +525,7 @@ plt.tight_layout()
 plt.savefig(IMAGE_DIR / "04_loan_term_approval_rate.png", dpi=150, bbox_inches="tight")
 plt.show()
 
-# %% [markdown]
+# %% [markdown] id="86074a80"
 # **Findings & Insights (Categorical Parity and Duration Risk):**
 # - **Demographic Parity:** Both categorical features are nearly evenly split and exhibit virtually identical approval rates: `Graduate` (**62.45%**, $n = 2,144$) vs. `Not Graduate` (**61.98%**, $n = 2,125$), and `self_employed = Yes` (**62.23%**, $n = 2,150$) vs. `No` (**62.20%**, $n = 2,119$). The under-0.5 percentage point difference indicates that lending decisions in this dataset are governed by creditworthiness and repayment terms rather than education or employment type.
 # - **Sharp Short-Term Loan Premium:** `loan_term` exhibits a pronounced non-linear step change rather than a smooth downward slope. Short-duration loans of **2 years (78.0%)** and **4 years (81.9%)** sit **15.8 to 19.7 percentage points above** the 62.2% dataset baseline. Every duration from **6 to 20 years** falls below baseline, clustering narrowly between **52.5% (10 years)** and **60.9% (18 years)**.
@@ -553,7 +541,7 @@ plt.show()
 #
 # Unlike Pearson $r$, $I(X; Y) \ge 0$ is strictly zero if and only if $X$ and $Y$ are statistically independent.
 
-# %%
+# %% colab={"base_uri": "https://localhost:8080/", "height": 804} executionInfo={"elapsed": 1090, "status": "ok", "timestamp": 1795672918583, "user": {"displayName": "Visal Pov", "userId": "03683547320682918581"}, "user_tz": -420} id="3995d4ac" outputId="b6b80ab8-93a9-4811-d9ec-35fbf9f0007e"
 sample_3d = df.sample(n=min(900, len(df)), random_state=RANDOM_STATE)
 approved_3d = sample_3d[sample_3d["loan_status"] == 1]
 rejected_3d = sample_3d[sample_3d["loan_status"] == 0]
@@ -580,7 +568,7 @@ plt.tight_layout()
 plt.savefig(IMAGE_DIR / "05_3d_credit_landscape.png", dpi=150, bbox_inches="tight")
 plt.show()
 
-# %%
+# %% colab={"base_uri": "https://localhost:8080/", "height": 415} executionInfo={"elapsed": 7, "status": "ok", "timestamp": 1795672918601, "user": {"displayName": "Visal Pov", "userId": "03683547320682918581"}, "user_tz": -420} id="06f11686" outputId="b60ad69b-9ce2-42e7-e401-7bbfdb5fc2d4"
 target   = "loan_status"
 features = [c for c in df.columns if c != target]
 
@@ -605,7 +593,7 @@ display(style_table(
     cmap="Blues",
 ))
 
-# %%
+# %% colab={"base_uri": "https://localhost:8080/", "height": 300} executionInfo={"elapsed": 886, "status": "ok", "timestamp": 1795672919547, "user": {"displayName": "Visal Pov", "userId": "03683547320682918581"}, "user_tz": -420} id="77df2107" outputId="02778d36-dc15-4a81-fb3a-3fd4aee060e8"
 fig, ax = plt.subplots(1, 2, figsize=(13, 4.8))
 
 mi_sorted = relevance["mutual information"].sort_values()
@@ -632,7 +620,7 @@ plt.tight_layout()
 plt.savefig(IMAGE_DIR / "06_feature_relevance.png", dpi=150, bbox_inches="tight")
 plt.show()
 
-# %%
+# %% colab={"base_uri": "https://localhost:8080/"} executionInfo={"elapsed": 18, "status": "ok", "timestamp": 1795672919570, "user": {"displayName": "Visal Pov", "userId": "03683547320682918581"}, "user_tz": -420} id="228eb647" outputId="daf359cf-f610-4549-ceb2-d8f0178da665"
 print("Target  :", target)
 print("Features:", features, f"({len(features)})")
 print("\nFeature pairs with |correlation| > 0.8 (possible redundancy):")
@@ -640,7 +628,7 @@ cm = enc.corr().abs().where(np.triu(np.ones((len(features),) * 2, dtype=bool), k
 high_corr = cm.stack().loc[lambda s: s > 0.8].round(3)
 print(high_corr.to_string() if not high_corr.empty else "  None")
 
-# %% [markdown]
+# %% [markdown] id="1ffafd32"
 # **Feature Selection Decision (Retain All 11 Predictors):**
 # - The 3D credit landscape visually confirms two clean decision structures: a vertical plane around `cibil_score ≈ 550` separating the bulk of approvals from rejections, plus a cluster of approved green points below 550 concentrated at short loan terms (`2–4` years).
 # - Both univariate metrics rank `cibil_score` (`MI = 0.5042`, $r = +0.7705$) and `loan_term` (`MI = 0.0193`, $r = -0.1130$) as the primary individual signals, while `income_annum`, `loan_amount`, and asset fields register near-zero univariate relevance (`MI <= 0.0069`).
@@ -648,11 +636,17 @@ print(high_corr.to_string() if not high_corr.empty else "  None")
 #
 # ---
 #
-# ## 4. Preprocessing Pipeline & Split
+# ## 4. Preprocessing Pipeline, Split & 50/50 Random Undersampling
 #
-# We partition the dataset using a **stratified 80 / 20 train/test split** (`3,415` training rows, `854` held-out test rows). **Stratification** preserves the exact class ratio (`62.23%` train vs. `62.18%` test) across partitions, preventing evaluation variance from class-proportion drift.
+# We partition the dataset using a **stratified 80 / 20 train/test split** (`3,415` training rows, `854` held-out test rows). **Stratification** preserves the real-world class ratio (`62.23%` train vs. `62.18%` test) across partitions, ensuring our held-out evaluation measures realistic production performance.
 #
-# All statistical transformations are encapsulated inside a scikit-learn `ColumnTransformer` fitted exclusively on training folds during cross-validation and model training to prevent **data leakage**:
+# To eliminate majority-class bias during model fitting without introducing synthetic records or extra serving dependencies, we apply **random undersampling of the majority (`Approved`) class** to an exact **50 / 50** split **exclusively on training data**:
+#
+# - **Leak-Free Cross-Validation (`BalancedStratifiedKFold`):** Inside 5-fold stratified cross-validation, *only* each fold's training split is randomly undersampled to 50/50 (`1,032` Approved + `1,032` Rejected = `2,064` rows), while every validation fold remains at the untouched real-world `62.2% / 37.8%` distribution (`683` rows).
+# - **Final Model Training (`X_train_bal`, `y_train_bal`):** All tuned individual models and the stacking meta-classifier are fitted on the exact 50/50 undersampled training set (`1,290` Approved + `1,290` Rejected = `2,580` real rows, dropping `835` Approved training rows). The held-out test set (`854` rows, `62.18% / 37.82%`) is never resampled or touched until final verification.
+# - **Pure scikit-learn Deployment:** Because undersampling happens strictly at training time, the serialized `loan_pipeline.joblib` remains a pure scikit-learn `Pipeline` with zero `imbalanced-learn` runtime dependency.
+#
+# All statistical transformations are encapsulated inside a scikit-learn `ColumnTransformer` fitted exclusively on balanced training folds to prevent **data leakage**:
 #
 # - **Defensive Imputation (`SimpleImputer`):** Even though the historical CSV has 0 missing values, embedding `most_frequent` (categorical) and `median` (numeric) imputers inside the serialized pipeline ensures production API payloads with `null` fields degrade gracefully rather than raising runtime exceptions.
 # - **Categorical Encoding (`OneHotEncoder`):** `drop="if_binary"` encodes binary categories (`education`, `self_employed`) into single indicator columns (`0/1`), avoiding collinear dummy-variable traps while `handle_unknown="ignore"` protects against unseen categories at inference time.
@@ -662,14 +656,241 @@ print(high_corr.to_string() if not high_corr.empty else "  None")
 #
 # Standardization is essential for distance-based (`KNN`), kernel-based (`SVM`), and regularized linear (`Logistic Regression`) learners so high-magnitude monetary features (in tens of millions) do not dominate small-scale integer features (`loan_term`, `no_of_dependents`).
 
-# %%
+# %% colab={"base_uri": "https://localhost:8080/"} executionInfo={"elapsed": 12, "status": "ok", "timestamp": 1795672919587, "user": {"displayName": "Visal Pov", "userId": "03683547320682918581"}, "user_tz": -420} id="fa300681" outputId="8ccd3ec0-a7c3-4c6b-82c1-87b754ecb713"
+def undersample_indices(y_arr, random_state: int = RANDOM_STATE) -> np.ndarray:
+    """Return shuffled positional indices with the majority class randomly undersampled to 50/50."""
+    y_np = np.asarray(y_arr)
+    rng = np.random.default_rng(random_state)
+    pos_idx = np.flatnonzero(y_np == 1)
+    neg_idx = np.flatnonzero(y_np == 0)
+    n_min = min(len(pos_idx), len(neg_idx))
+    pos_keep = rng.choice(pos_idx, size=n_min, replace=False) if len(pos_idx) > n_min else pos_idx
+    neg_keep = rng.choice(neg_idx, size=n_min, replace=False) if len(neg_idx) > n_min else neg_idx
+    kept = np.concatenate([pos_keep, neg_keep])
+    rng.shuffle(kept)
+    return kept
+
+
+def undersample_majority(X_in: pd.DataFrame, y_in: pd.Series, random_state: int = RANDOM_STATE):
+    """Randomly undersample the majority class to an exact 50/50 split using only real rows."""
+    idx = undersample_indices(y_in, random_state=random_state)
+    return X_in.iloc[idx].copy(), y_in.iloc[idx].copy()
+
+
+class BalancedStratifiedKFold:
+    """Stratified K-Fold splitter that undersamples ONLY each training fold to 50/50
+    while keeping every validation fold at the real-world class distribution."""
+
+    def __init__(self, n_splits: int = 5, shuffle: bool = True, random_state: int = 42):
+        self.n_splits = n_splits
+        self.shuffle = shuffle
+        self.random_state = random_state
+
+    def split(self, X, y, groups=None):
+        skf = StratifiedKFold(
+            n_splits=self.n_splits, shuffle=self.shuffle, random_state=self.random_state
+        )
+        y_np = np.asarray(y)
+        for fold_i, (tr_idx, val_idx) in enumerate(skf.split(X, y_np)):
+            bal_rel = undersample_indices(y_np[tr_idx], random_state=self.random_state + fold_i)
+            yield tr_idx[bal_rel], val_idx
+
+    def get_n_splits(self, X=None, y=None, groups=None):
+        return self.n_splits
+
+
 X, y = df[features], df[target]
 X_train, X_test, y_train, y_test = train_test_split(
     X, y, test_size=TEST_SIZE, stratify=y, random_state=RANDOM_STATE,
 )
-print("Train shape:", X_train.shape, "| Test shape:", X_test.shape)
-print("Train approval rate:", round(y_train.mean(), 4),
-      "| Test approval rate:", round(y_test.mean(), 4))
+X_train_bal, y_train_bal = undersample_majority(X_train, y_train, random_state=RANDOM_STATE)
+
+split_summary = pd.DataFrame([
+    {
+        "Partition": "Full Train (Original 62/37)",
+        "Rows": len(y_train),
+        "Approved (1)": int((y_train == 1).sum()),
+        "Rejected (0)": int((y_train == 0).sum()),
+        "Approval Rate": round(float(y_train.mean()), 4),
+    },
+    {
+        "Partition": "Balanced Train (50/50 Undersampled)",
+        "Rows": len(y_train_bal),
+        "Approved (1)": int((y_train_bal == 1).sum()),
+        "Rejected (0)": int((y_train_bal == 0).sum()),
+        "Approval Rate": round(float(y_train_bal.mean()), 4),
+    },
+    {
+        "Partition": "Held-Out Test (Untouched Real Prior)",
+        "Rows": len(y_test),
+        "Approved (1)": int((y_test == 1).sum()),
+        "Rejected (0)": int((y_test == 0).sum()),
+        "Approval Rate": round(float(y_test.mean()), 4),
+    },
+]).set_index("Partition")
+display(style_table(split_summary, caption="Train / Balanced-Train / Held-Out Test Split Summary", precision=4))
+
+# %% id="f4a07001"
+# Figure 07: Data Split & 50/50 Random Undersampling Process (matching Figure 02 donut & palette style)
+full_app, full_rej = int((y == 1).sum()), int((y == 0).sum())
+tr_app, tr_rej     = int((y_train == 1).sum()), int((y_train == 0).sum())
+bal_app, bal_rej   = int((y_train_bal == 1).sum()), int((y_train_bal == 0).sum())
+te_app, te_rej     = int((y_test == 1).sum()), int((y_test == 0).sum())
+dropped_app        = tr_app - bal_app
+
+fig = plt.figure(figsize=(15.4, 5.1))
+gs = fig.add_gridspec(1, 3, width_ratios=[1.85, 1.0, 1.0], wspace=0.22)
+ax_bar = fig.add_subplot(gs[0, 0])
+ax_d1  = fig.add_subplot(gs[0, 1])
+ax_d2  = fig.add_subplot(gs[0, 2])
+
+stages = [
+    "1. Full Dataset\n(62.2 / 37.8)",
+    "2. 80% Train\n(Before Balance)",
+    "3. Balanced Train\n(50.0 / 50.0)",
+    "4. 20% Held-Out\nTest (Untouched)",
+]
+x_st = np.arange(len(stages))
+rej_vals  = np.array([full_rej, tr_rej, bal_rej, te_rej])
+app_vals  = np.array([full_app, tr_app, bal_app, te_app])
+drop_vals = np.array([0, 0, dropped_app, 0])
+
+w = 0.56
+ax_bar.bar(x_st, rej_vals, width=w, color=PALETTE_REJECTED, edgecolor="white", linewidth=1.2, label="Rejected (0)")
+ax_bar.bar(x_st, app_vals, width=w, bottom=rej_vals, color=PALETTE_APPROVED, edgecolor="white", linewidth=1.2, label="Approved (1)")
+ax_bar.bar(
+    x_st, drop_vals, width=w, bottom=rej_vals + app_vals,
+    color="#e2e8f0", edgecolor="#64748b", linewidth=1.1, hatch="///", alpha=0.85,
+    label="Dropped Approved (train only)",
+)
+
+for xi, (rv, av, dv) in enumerate(zip(rej_vals, app_vals, drop_vals)):
+    ax_bar.text(xi, rv / 2, f"{rv:,}", ha="center", va="center", color="white", fontsize=8.8, fontweight="bold")
+    ax_bar.text(xi, rv + av / 2, f"{av:,}", ha="center", va="center", color="white", fontsize=8.8, fontweight="bold")
+    if dv > 0:
+        ax_bar.text(xi, rv + av + dv / 2, f"-{dv:,}", ha="center", va="center", color="#334155", fontsize=8.5, fontweight="bold")
+        ax_bar.text(xi, rv + av + dv + 95, f"Kept: {rv + av:,}", ha="center", va="bottom", color="#0f172a", fontsize=9, fontweight="bold")
+    else:
+        ax_bar.text(xi, rv + av + 95, f"{rv + av:,}", ha="center", va="bottom", color="#0f172a", fontsize=9, fontweight="bold")
+
+# Process flow annotations placed cleanly above bars with white pill backgrounds
+ax_bar.annotate(
+    "80/20 stratified", xy=(0.76, 3860), xytext=(0.48, 4480),
+    arrowprops=dict(arrowstyle="->", color=PALETTE_SLATE, lw=1.4, connectionstyle="arc3,rad=-0.18"),
+    ha="center", va="center", fontsize=8.0, fontweight="semibold", color=PALETTE_SLATE,
+    bbox=dict(boxstyle="round,pad=0.22", facecolor="white", edgecolor="#cbd5e1", alpha=0.95),
+)
+ax_bar.annotate(
+    "Undersample majority", xy=(1.76, 3440), xytext=(1.46, 3980),
+    arrowprops=dict(arrowstyle="->", color=PALETTE_PRIMARY, lw=1.4, connectionstyle="arc3,rad=-0.18"),
+    ha="center", va="center", fontsize=8.0, fontweight="semibold", color=PALETTE_PRIMARY,
+    bbox=dict(boxstyle="round,pad=0.22", facecolor="white", edgecolor="#bfdbfe", alpha=0.95),
+)
+
+ax_bar.set_xticks(x_st)
+ax_bar.set_xticklabels(stages, fontsize=8.8)
+ax_bar.set_ylim(0, 5050)
+ax_bar.set_ylabel("Applications")
+ax_bar.set_title("Step-by-Step Split & Random Undersampling Process", pad=12)
+ax_bar.legend(loc="upper right", frameon=True, fontsize=8.2)
+
+
+def draw_balance_donut(ax, counts_pair, title):
+    total = sum(counts_pair)
+    wedges, texts, autotexts = ax.pie(
+        counts_pair,
+        labels=["Approved", "Rejected"],
+        colors=[PALETTE_APPROVED, PALETTE_REJECTED],
+        startangle=90,
+        explode=(0.03, 0),
+        autopct=lambda p: f"{p:.1f}%\n({int(round(p * total / 100)):,})",
+        pctdistance=0.72,
+        wedgeprops=dict(width=0.56, edgecolor="white", linewidth=2.2),
+        textprops=dict(fontsize=9.2, fontweight="bold"),
+    )
+    for at in autotexts:
+        at.set_color("white")
+        at.set_fontsize(8.8)
+    ax.axis("equal")
+    ax.set_title(title, pad=10)
+
+
+draw_balance_donut(ax_d1, [bal_app, bal_rej], f"Balanced Train Set\n(50/50 · n={bal_app + bal_rej:,})")
+draw_balance_donut(ax_d2, [te_app, te_rej], f"Held-Out Test Set\n(Real Prior · n={te_app + te_rej:,})")
+
+fig.suptitle("Train / Test Stratification and 50/50 Training-Only Undersampling", y=1.05, fontsize=13, fontweight="bold")
+plt.tight_layout()
+plt.savefig(IMAGE_DIR / "07_undersampling_split_process.png", dpi=150, bbox_inches="tight")
+plt.show()
+
+# %% id="f4a08001"
+# Figure 08: Leak-Free 5-Fold BalancedStratifiedKFold CV Process Schematic
+cv_preview = BalancedStratifiedKFold(n_splits=CV_FOLDS, shuffle=True, random_state=RANDOM_STATE)
+fold_labels, tr_a_list, tr_r_list, dr_a_list, va_a_list, va_r_list = [], [], [], [], [], []
+y_tr_np = np.asarray(y_train)
+n_tr_total = len(y_tr_np)
+
+for fi, (tr_idx, val_idx) in enumerate(cv_preview.split(X_train, y_train), start=1):
+    tr_a = int((y_tr_np[tr_idx] == 1).sum())
+    tr_r = int((y_tr_np[tr_idx] == 0).sum())
+    va_a = int((y_tr_np[val_idx] == 1).sum())
+    va_r = int((y_tr_np[val_idx] == 0).sum())
+    dr_a = n_tr_total - (tr_a + tr_r + va_a + va_r)
+    fold_labels.append(f"Fold {fi}")
+    tr_a_list.append(tr_a)
+    tr_r_list.append(tr_r)
+    dr_a_list.append(dr_a)
+    va_a_list.append(va_a)
+    va_r_list.append(va_r)
+
+y_pos = np.arange(CV_FOLDS)[::-1]
+tr_a_arr = np.array(tr_a_list)
+tr_r_arr = np.array(tr_r_list)
+dr_a_arr = np.array(dr_a_list)
+va_a_arr = np.array(va_a_list)
+va_r_arr = np.array(va_r_list)
+
+fig, ax = plt.subplots(figsize=(12.6, 4.9))
+bh = 0.56
+l0 = np.zeros(CV_FOLDS)
+l1 = tr_a_arr
+l2 = l1 + tr_r_arr
+l3 = l2 + dr_a_arr
+l4 = l3 + va_a_arr
+
+ax.barh(y_pos, tr_a_arr, left=l0, height=bh, color=PALETTE_APPROVED, edgecolor="white", linewidth=1.2, label="Train Fold — Approved (50%)")
+ax.barh(y_pos, tr_r_arr, left=l1, height=bh, color=PALETTE_REJECTED, edgecolor="white", linewidth=1.2, label="Train Fold — Rejected (50%)")
+ax.barh(y_pos, dr_a_arr, left=l2, height=bh, color="#e2e8f0", edgecolor="#64748b", linewidth=1.0, hatch="///", alpha=0.85, label="Dropped Approved (train fold only)")
+ax.barh(y_pos, va_a_arr, left=l3, height=bh, color=PALETTE_PRIMARY, edgecolor="white", linewidth=1.2, label="Val Fold — Approved (62.2%)")
+ax.barh(y_pos, va_r_arr, left=l4, height=bh, color=PALETTE_AMBER, edgecolor="white", linewidth=1.2, label="Val Fold — Rejected (37.8%)")
+
+for yi, ta, tr, da, va, vr in zip(y_pos, tr_a_arr, tr_r_arr, dr_a_arr, va_a_arr, va_r_arr):
+    ax.text(ta / 2, yi, f"{ta:,}", ha="center", va="center", color="white", fontsize=8.8, fontweight="bold")
+    ax.text(ta + tr / 2, yi, f"{tr:,}", ha="center", va="center", color="white", fontsize=8.8, fontweight="bold")
+    ax.text(ta + tr + da / 2, yi, f"-{da:,}", ha="center", va="center", color="#334155", fontsize=8.4, fontweight="bold")
+    ax.text(ta + tr + da + va / 2, yi, f"{va:,}", ha="center", va="center", color="white", fontsize=8.6, fontweight="bold")
+    ax.text(ta + tr + da + va + vr / 2, yi, f"{vr:,}", ha="center", va="center", color="white", fontsize=8.4, fontweight="bold")
+
+# Region dividers and column headers
+ax.axvline(float(l2.mean()), color=PALETTE_SLATE, linestyle="--", linewidth=1.2, alpha=0.7)
+ax.axvline(float(l3.mean()), color=PALETTE_PRIMARY, linestyle="--", linewidth=1.4, alpha=0.85)
+ax.text(float(l2.mean()) / 2, CV_FOLDS - 0.35, "50/50 Undersampled Train Fold (~2,064 rows)",
+        ha="center", va="bottom", fontsize=9.2, fontweight="bold", color="#0f172a")
+ax.text(float(l2.mean() + l3.mean()) / 2, CV_FOLDS - 0.35, "Dropped\n(~668)",
+        ha="center", va="bottom", fontsize=8.4, fontweight="semibold", color="#475569")
+ax.text(float(l3.mean() + n_tr_total) / 2, CV_FOLDS - 0.35, "Untouched Val Fold\n(683 rows · 62/37)",
+        ha="center", va="bottom", fontsize=8.8, fontweight="bold", color=PALETTE_PRIMARY)
+
+ax.set_yticks(y_pos)
+ax.set_yticklabels(fold_labels, fontsize=9.5, fontweight="semibold")
+ax.set_xlim(0, n_tr_total + 40)
+ax.set_ylim(-0.6, CV_FOLDS + 0.35)
+ax.set_xlabel("Training-Set Applications Partitioned per Fold (Total X_train = 3,415)")
+ax.set_title("Leak-Free 5-Fold BalancedStratifiedKFold Cross-Validation Process", pad=16)
+ax.legend(loc="upper center", bbox_to_anchor=(0.5, -0.15), ncol=3, frameon=True, fontsize=8.8)
+plt.tight_layout()
+plt.savefig(IMAGE_DIR / "08_balanced_cv_folds_process.png", dpi=150, bbox_inches="tight")
+plt.show()
 
 cat_cols = ["education", "self_employed"]
 num_cols = [c for c in X.columns if c not in cat_cols]
@@ -690,17 +911,17 @@ preprocessor = ColumnTransformer([
 print("\nCategorical columns:", cat_cols)
 print("Numeric columns    :", num_cols)
 
-# %%
-# Verify transformed feature matrix shape, missing values, and encoded feature names
+# %% colab={"base_uri": "https://localhost:8080/"} executionInfo={"elapsed": 12, "status": "ok", "timestamp": 1795672919601, "user": {"displayName": "Visal Pov", "userId": "03683547320682918581"}, "user_tz": -420} id="684fb7f8" outputId="6d3dbd90-3039-4ebf-f0cb-e37ad47947cb"
+# Verify transformed feature matrix shape, missing values, and encoded feature names on balanced training set
 pre_check = clone(preprocessor)
-X_train_t = pre_check.fit_transform(X_train)
+X_train_t = pre_check.fit_transform(X_train_bal)
 out_names = pre_check.get_feature_names_out()
 
-print("Transformed X_train shape:", X_train_t.shape)
-print("Any NaNs after transform :", bool(np.isnan(X_train_t).any()))
-print("Output feature names     :", list(out_names))
+print("Transformed X_train_bal shape:", X_train_t.shape)
+print("Any NaNs after transform     :", bool(np.isnan(X_train_t).any()))
+print("Output feature names         :", list(out_names))
 
-# %%
+# %% colab={"base_uri": "https://localhost:8080/", "height": 387} executionInfo={"elapsed": 7, "status": "ok", "timestamp": 1795672919609, "user": {"displayName": "Visal Pov", "userId": "03683547320682918581"}, "user_tz": -420} id="a32d1f14" outputId="46203232-71b2-4e28-f86d-da5422da7222"
 X_train_t_df = pd.DataFrame(X_train_t, columns=out_names)
 num_out_cols = [c for c in out_names if c.startswith("num__")]
 num_df = X_train_t_df[num_out_cols].rename(
@@ -718,19 +939,19 @@ scale_check.index.name = "Numeric Feature"
 
 display(style_table(scale_check, caption="Post-Scaling Sanity Check (Train Numeric Features)", precision=4))
 
-# %% [markdown]
+# %% [markdown] id="f32a485a"
 # **Preprocessing Verification Findings:**
-# - The fitted `ColumnTransformer` preserves an exact `(3415, 11)` matrix with **0 NaN values**: 2 binary indicators (`cat__education_Not Graduate`, `cat__self_employed_Yes`) plus 9 standardized numeric columns.
-# - Every numeric feature achieves **Mean = 0.0000** and **Std = 1.0000** on `X_train`. The standardized `Min`/`Max` range highlights distribution symmetry vs. skewness: uniform-like features (`Income Annum`, `Cibil Score`) span symmetrically around `[-1.74, +1.74]`, while right-skewed asset classes (`Residential Assets Value`, `Commercial Assets Value`, `Bank Asset Value`) reach `+3.00` to `+3.38` standard deviations above the mean.
-# - All model benchmarking (Section 5), hyperparameter tuning (Section 6.1), and meta-classifier fitting (Section 6.2) operate exclusively on `X_train` and `y_train`; the held-out test set remains untouched until final verification.
+# - The fitted `ColumnTransformer` preserves an exact `(2580, 11)` balanced training matrix (`1,290` Approved / `1,290` Rejected) with **0 NaN values**: 2 binary indicators (`cat__education_Not Graduate`, `cat__self_employed_Yes`) plus 9 standardized numeric columns.
+# - Every numeric feature achieves **Mean = 0.0000** and **Std = 1.0000** on `X_train_bal`. The standardized `Min`/`Max` range highlights distribution symmetry vs. skewness: uniform-like features (`Income Annum` `[-1.77, +1.73]`, `Cibil Score` `[-1.54, +1.93]`) stay roughly symmetric, while right-skewed asset classes (`Residential Assets Value`, `Commercial Assets Value`, `Bank Asset Value`) reach `+3.03` to `+3.36` standard deviations above the mean.
+# - All model benchmarking (Section 5), hyperparameter tuning (Section 6.1), and meta-classifier fitting (Section 6.2) train exclusively on 50/50 undersampled training folds; validation folds and the 854-row held-out test set remain untouched at the real-world `62.2% / 37.8%` prior.
 #
 # ---
 #
 # ## 5. Model Selection & Benchmarking
 #
-# To ensure model selection is grounded in disciplined evidence, we benchmark **6 diverse classifiers** against a naive **`DummyClassifier` (majority-class baseline)** using **5-fold stratified cross-validation** on the training set.
+# To ensure model selection is grounded in disciplined evidence, we benchmark **6 diverse classifiers** against a naive **`DummyClassifier` (stratified 50/50 baseline)** using **leak-free 5-fold balanced cross-validation** (`BalancedStratifiedKFold`) on the training set. (On an exact 50/50 training fold, `strategy="most_frequent"` breaks ties by predicting only `Rejected`, yielding `F1 = 0.0`; `strategy="stratified"` therefore serves as the clean random-chance anchor.)
 #
-# - **Stratified $K$-Fold Cross-Validation ($K = 5$):** Partitions `X_train` into 5 equal class-balanced folds. Each candidate trains on 4 folds (`80%`) and validates on the remaining fold (`20%`), rotating 5 times so every observation is evaluated out-of-sample. Reporting **$\text{mean} \pm \text{std}$** across folds quantifies both expected generalization and variance stability.
+# - **Balanced Stratified $K$-Fold Cross-Validation ($K = 5$):** Partitions `X_train` into 5 stratified folds, then randomly undersamples *only* each fold's training split to an exact 50/50 balance (`~2,064` rows) while evaluating on the untouched real-world validation fold (`~683` rows, `62.2% / 37.8%`). Reporting **$\text{mean} \pm \text{std}$** across folds quantifies both expected generalization and variance stability.
 # - **Overfitting Diagnostic (`F1 Gap`):** Computing `return_train_score=True` lets us measure the train-validation gap:
 #
 # $$\Delta_{\text{overfit}} = \text{F1}_{\text{train}} - \text{F1}_{\text{CV}}$$
@@ -739,7 +960,7 @@ display(style_table(scale_check, caption="Post-Scaling Sanity Check (Train Numer
 #
 # | Model | Family / Role |
 # |---|---|
-# | Baseline (Majority) | Naive majority-class anchor (`DummyClassifier`) |
+# | Baseline (Stratified 50/50) | Random-chance 50/50 anchor (`DummyClassifier`) |
 # | Logistic Regression | L2-regularized linear classifier |
 # | K-Nearest Neighbors | Distance-based non-linear classifier |
 # | Support Vector Machine (RBF) | Radial kernel non-linear margin classifier |
@@ -747,18 +968,18 @@ display(style_table(scale_check, caption="Post-Scaling Sanity Check (Train Numer
 # | Random Forest | Bagged ensemble of decorrelated decision trees |
 # | Gradient Boosting | Sequential residual-correcting boosted trees |
 
-# %%
+# %% colab={"base_uri": "https://localhost:8080/", "height": 482} executionInfo={"elapsed": 19537, "status": "ok", "timestamp": 1795672939148, "user": {"displayName": "Visal Pov", "userId": "03683547320682918581"}, "user_tz": -420} id="c7dc5f24" outputId="422f7d2d-e76d-41d6-e014-37cd5ad21ca7"
 models = {
-    "Baseline (Majority)": DummyClassifier(strategy="most_frequent"),
-    "Logistic Regression": LogisticRegression(max_iter=2000, random_state=RANDOM_STATE),
-    "KNN":                 KNeighborsClassifier(n_neighbors=11),
-    "SVM":                 SVC(kernel="rbf", probability=True, random_state=RANDOM_STATE),
-    "Decision Tree":       DecisionTreeClassifier(random_state=RANDOM_STATE),
-    "Random Forest":       RandomForestClassifier(n_estimators=200, random_state=RANDOM_STATE, n_jobs=-1),
-    "Gradient Boosting":   GradientBoostingClassifier(random_state=RANDOM_STATE),
+    "Baseline (Stratified 50/50)": DummyClassifier(strategy="stratified", random_state=RANDOM_STATE),
+    "Logistic Regression":         LogisticRegression(max_iter=2000, random_state=RANDOM_STATE),
+    "KNN":                         KNeighborsClassifier(n_neighbors=11),
+    "SVM":                         SVC(kernel="rbf", probability=True, random_state=RANDOM_STATE),
+    "Decision Tree":               DecisionTreeClassifier(random_state=RANDOM_STATE),
+    "Random Forest":               RandomForestClassifier(n_estimators=200, random_state=RANDOM_STATE, n_jobs=-1),
+    "Gradient Boosting":           GradientBoostingClassifier(random_state=RANDOM_STATE),
 }
 
-cv = StratifiedKFold(n_splits=CV_FOLDS, shuffle=True, random_state=RANDOM_STATE)
+cv = BalancedStratifiedKFold(n_splits=CV_FOLDS, shuffle=True, random_state=RANDOM_STATE)
 scoring = ["accuracy", "precision", "recall", "f1", "roc_auc"]
 pretty  = {
     "accuracy": "Accuracy",
@@ -805,7 +1026,7 @@ cv_results = pd.DataFrame(num_rows).set_index("Model").sort_values("F1", ascendi
 cv_display = pd.DataFrame(fmt_rows).set_index("Model").loc[cv_results.index]
 display(style_table(cv_display, caption="5-Fold Stratified Cross-Validation Benchmark (Mean ± Std)", precision=4))
 
-# %%
+# %% colab={"base_uri": "https://localhost:8080/", "height": 866} executionInfo={"elapsed": 773, "status": "ok", "timestamp": 1795672939922, "user": {"displayName": "Visal Pov", "userId": "03683547320682918581"}, "user_tz": -420} id="186b377f" outputId="3260dbbb-513f-4fa5-f363-fdf2b2491872"
 plot_metrics  = ["Accuracy", "Precision", "Recall", "F1", "ROC-AUC"]
 metric_colors = [PALETTE_PRIMARY, PALETTE_TEAL, PALETTE_AMBER, PALETTE_APPROVED, PALETTE_ACCENT]
 
@@ -854,7 +1075,7 @@ fig.suptitle("5-Fold Cross-Validation Performance by Model and Metric",
 if base_row is not None:
     fig.text(
         0.5, 0.915,
-        f"Majority baseline excluded from z-scale "
+        f"Stratified 50/50 baseline excluded from z-scale "
         f"(F1: {base_row['F1']:.4f}, Accuracy: {base_row['Accuracy']:.4f}, ROC-AUC: {base_row['ROC-AUC']:.4f})",
         ha="center", fontsize=9.2, color="#475569", style="italic",
     )
@@ -867,33 +1088,33 @@ leg = fig.legend(
 fig.subplots_adjust(top=0.89, bottom=0.16)
 
 plt.savefig(
-    IMAGE_DIR / "07_model_comparison_3d.png", dpi=150,
+    IMAGE_DIR / "09_model_comparison_3d.png", dpi=150,
     bbox_inches="tight", bbox_extra_artists=[ax.zaxis.label, leg], pad_inches=0.25,
 )
 plt.show()
 
-# %% [markdown]
+# %% [markdown] id="ff7828f3"
 # **Benchmark Findings & Insights:**
-# - **Substantial Lift Over Baseline:** The naive majority-class anchor predicts every applicant as `Approved`, achieving `Accuracy = 0.6223`, `Recall = 1.0000`, `F1 = 0.7671`, and random-chance ranking (`ROC-AUC = 0.5000`). All six trained models surpass it decisively by `+0.164` to `+0.218` F1.
-# - **Clear Separation Between Tree-Based and Smooth Classifiers:** The three tree-based families occupy the top tier with tight fold stability: **`Gradient Boosting` (`F1 = 0.9852 ± 0.0042`, `ROC-AUC = 0.9977 ± 0.0011`)**, **`Random Forest` (`F1 = 0.9852 ± 0.0039`, `ROC-AUC = 0.9963 ± 0.0024`)**, and **`Decision Tree` (`F1 = 0.9795 ± 0.0041`)**. Smooth/distance learners trail by `3.2` to `5.4` percentage points (`SVM`: `0.9531`, `KNN`: `0.9350`, `Logistic Regression`: `0.9313`). This performance gap directly mirrors our EDA finding: retail credit policy follows sharp axis-aligned thresholds (`cibil_score ≈ 550`, `loan_term <= 4`) and ratio interactions that decision splits capture far more accurately than linear hyperplanes or Euclidean neighborhoods.
-# - **Bias-Variance Diagnosis:** `Logistic Regression` exhibits the smallest gap (`+0.0024`) because it underfits the non-linear boundary (high bias). Conversely, unpruned `Decision Tree` (`Train F1 = 1.0000`, gap `+0.0205`) and `Random Forest` (`Train F1 = 1.0000`, gap `+0.0148`) memorize training folds, signaling clear headroom for regularization during hyperparameter tuning.
+# - **Substantial Lift Over Baseline:** The naive stratified 50/50 anchor predicts randomly with equal class probabilities, achieving `Accuracy = 0.4922`, `Recall = 0.4908`, `F1 = 0.5461`, and random-chance ranking (`ROC-AUC = 0.4927`). All six trained models surpass it decisively by `+0.368` to `+0.431` F1.
+# - **Clear Separation Between Tree-Based and Smooth Classifiers:** The three tree-based families occupy the top tier with tight fold stability: **`Decision Tree` (`F1 = 0.9772 ± 0.0045`, `ROC-AUC = 0.9724 ± 0.0051`)**, **`Gradient Boosting` (`F1 = 0.9764 ± 0.0062`, `ROC-AUC = 0.9972 ± 0.0011`)**, and **`Random Forest` (`F1 = 0.9761 ± 0.0052`, `ROC-AUC = 0.9969 ± 0.0016`)**. Smooth/distance learners trail by `3.5` to `6.3` percentage points (`SVM`: `0.9409`, `Logistic Regression`: `0.9333`, `KNN`: `0.9144`). This performance gap directly mirrors our EDA finding: retail credit policy follows sharp axis-aligned thresholds (`cibil_score ≈ 550`, `loan_term <= 4`) and ratio interactions that decision splits capture far more accurately than linear hyperplanes or Euclidean neighborhoods.
+# - **Bias-Variance Diagnosis:** `Logistic Regression` exhibits a slightly negative gap (`-0.0088`) because the validation fold's higher 62.2% positive prevalence yields higher positive-class precision than the 50/50 training fold while the linear model underfits the step boundary (high bias). Conversely, unpruned `Decision Tree` (`Train F1 = 1.0000`, gap `+0.0228`), `Random Forest` (`Train F1 = 1.0000`, gap `+0.0239`), and `Gradient Boosting` (`Train F1 = 0.9958`, gap `+0.0194`) leave clear headroom for hyperparameter tuning.
 #
 # ---
 #
 # ## 6. Hyperparameter Tuning & Stacking
 #
 # ### 6.1 Shortlist Top 3 Models & Hyperparameter Tuning (`GridSearchCV`)
-# We shortlist the top three non-baseline classifiers by cross-validated **F1** (`Gradient Boosting`, `Random Forest`, and `Decision Tree`) and optimize their structural and regularization hyperparameters via exhaustive 5-fold **`GridSearchCV`** targeting F1.
+# We shortlist the top three non-baseline classifiers by cross-validated **F1** (`Decision Tree`, `Gradient Boosting`, and `Random Forest`) and optimize their structural and regularization hyperparameters via exhaustive 5-fold **`GridSearchCV`** over `BalancedStratifiedKFold` targeting F1, then refit each winning estimator strictly on `X_train_bal, y_train_bal` (50/50).
 
-# %%
-top3 = [m for m in cv_results.index if m != "Baseline (Majority)"][:3]
+# %% colab={"base_uri": "https://localhost:8080/", "height": 292} executionInfo={"elapsed": 10, "status": "ok", "timestamp": 1795672939934, "user": {"displayName": "Visal Pov", "userId": "03683547320682918581"}, "user_tz": -420} id="271d6918" outputId="efd80154-28b8-4875-bb42-8e9d238b9caa"
+top3 = [m for m in cv_results.index if "baseline" not in m.lower()][:3]
 print("Top 3 models shortlisted by CV F1:", top3)
 display(style_table(
     cv_display.loc[top3, ["Accuracy", "Precision", "Recall", "F1", "ROC-AUC", "Train F1"]],
     caption="Shortlisted Top 3 Models for Hyperparameter Tuning",
 ))
 
-# %%
+# %% colab={"background_save": true} id="a351d405"
 grids = {
     "Logistic Regression": {
         "model__C": [0.1, 1, 10],
@@ -922,14 +1143,20 @@ grids = {
     },
 }
 
-tuned, tune_rows = {}, []
+tuned, tuned_estimators, tune_rows = {}, {}, []
 for name in top3:
+    base_pipe = Pipeline([("pre", clone(preprocessor)), ("model", clone(models[name]))])
     gs = GridSearchCV(
-        Pipeline([("pre", clone(preprocessor)), ("model", clone(models[name]))]),
-        grids[name], cv=cv, scoring="f1", n_jobs=-1,
+        base_pipe, grids[name], cv=cv, scoring="f1", refit=False, n_jobs=-1,
     )
     gs.fit(X_train, y_train)
     tuned[name] = gs
+
+    # Refit strictly on the 50/50 undersampled training set (never on imbalanced X_train)
+    best_pipe = clone(base_pipe).set_params(**gs.best_params_)
+    best_pipe.fit(X_train_bal, y_train_bal)
+    tuned_estimators[name] = best_pipe
+
     before_f1 = cv_results.loc[name, "F1"]
     after_f1  = round(gs.best_score_, 4)
     tune_rows.append({
@@ -952,27 +1179,27 @@ display(style_table(
     cmap="Greens",
 ))
 
-# %% [markdown]
+# %% [markdown] id="9e8836c3"
 # **Hyperparameter Tuning Findings:**
-# - **`Gradient Boosting` (`0.9852` → `0.9890`, `+0.0038`):** Halving `learning_rate` to `0.05`, doubling trees (`n_estimators = 200`), and increasing `max_depth` from `3` to `4` allowed finer sequential interaction modeling (such as `cibil_score` × `loan_term` × `loan_amount / income_annum`), making it the top individual CV model.
-# - **`Decision Tree` (`0.9795` → `0.9836`, `+0.0041`):** Enforcing `min_samples_leaf = 5` pruned noisy single-sample leaves, cutting its overfitting gap by more than half (`+0.0205` down to `+0.0091`) while lifting CV F1 by `0.41` percentage points.
-# - **`Random Forest` (`0.9852` → `0.9852`, `0.0000`):** Already peaked at its default unpruned bagging configuration (`n_estimators = 200`, `max_depth = None`, `min_samples_leaf = 1`), since bootstrap averaging naturally dampens individual tree variance.
+# - **`Gradient Boosting` (`0.9764` → `0.9815`, `+0.0051`):** Halving `learning_rate` to `0.05`, doubling trees (`n_estimators = 200`), and increasing `max_depth` from `3` to `4` allowed finer sequential interaction modeling (such as `cibil_score` × `loan_term` × `loan_amount / income_annum`), making it the top individual CV model.
+# - **`Decision Tree` (`0.9772` → `0.9809`, `+0.0037`):** Enforcing `min_samples_leaf = 5` (`max_depth = None`) pruned noisy single-sample leaves, cutting its overfitting gap by more than half (`+0.0228` down to `+0.0091`) while lifting CV F1 by `0.37` percentage points.
+# - **`Random Forest` (`0.9761` → `0.9763`, `+0.0002`):** Achieved its best CV F1 with a leaner `n_estimators = 100` (`max_depth = None`, `min_samples_leaf = 1`), trimming model size while keeping strong ranking power (`ROC-AUC = 0.9970`).
 #
 # ### 6.2 Stacking Meta-Classifier & Meta-Learner Weights
 #
 # **Stacked generalization (stacking)** combines complementary learners through a two-level architecture rather than committing to one model family:
 #
-# 1. **Level-0 (Base Learners):** The three tuned tree models from Section 6.1 (`Gradient Boosting`, `Random Forest`, and `Decision Tree`).
-# 2. **Out-of-Fold (OOF) Probability Generation:** Each base learner is fitted across 5 stratified folds to produce unseen validation probabilities $p_m(x_i) = P_m(y_i = 1 \mid x_i)$ for every training row. Using OOF predictions prevents the meta-learner from over-weighting base models that memorize training data.
+# 1. **Level-0 (Base Learners):** The three tuned tree models from Section 6.1 (`Decision Tree`, `Gradient Boosting`, and `Random Forest`).
+# 2. **Out-of-Fold (OOF) Probability Generation:** Each base learner is fitted across 5 stratified folds of the 50/50 balanced training set (`X_train_bal`, `2,580` rows) to produce unseen validation probabilities $p_m(x_i) = P_m(y_i = 1 \mid x_i)$. Using OOF predictions prevents the meta-learner from over-weighting base models that memorize training data.
 # 3. **Level-1 (Meta-Learner):** A regularized `LogisticRegression` learns combination weights $w_1, w_2, w_3$ and intercept $b$ over the three base probabilities:
 #
-# $$P_{\text{meta}}(\text{Approved} \mid \mathbf{p}) = \sigma\!\left(w_1 p_{\text{GB}} + w_2 p_{\text{RF}} + w_3 p_{\text{DT}} + b\right), \qquad \sigma(u) = \frac{1}{1 + e^{-u}}$$
+# $$P_{\text{meta}}(\text{Approved} \mid \mathbf{p}) = \sigma\!\left(w_1 p_{\text{DT}} + w_2 p_{\text{GB}} + w_3 p_{\text{RF}} + b\right), \qquad \sigma(u) = \frac{1}{1 + e^{-u}}$$
 #
-# 4. **Single Deployable Artifact:** Wrapping `preprocessor` and `StackingClassifier` inside one scikit-learn `Pipeline` guarantees identical transformations during training, cross-validation, and EC2 API serving.
+# 4. **Single Deployable Artifact:** Wrapping `preprocessor` and `StackingClassifier` inside one pure scikit-learn `Pipeline` guarantees identical transformations during training, cross-validation, and EC2 API serving.
 
-# %%
+# %% colab={"background_save": true} id="32d427af"
 slug = lambda n: n.lower().replace(" ", "_")
-base_models = [(slug(n), clone(tuned[n].best_estimator_.named_steps["model"])) for n in top3]
+base_models = [(slug(n), clone(tuned_estimators[n].named_steps["model"])) for n in top3]
 
 stack_clf = StackingClassifier(
     estimators=base_models,
@@ -982,7 +1209,7 @@ stack_clf = StackingClassifier(
     n_jobs=-1,
 )
 stack_model = Pipeline([("pre", clone(preprocessor)), ("model", stack_clf)])
-stack_model.fit(X_train, y_train)
+stack_model.fit(X_train_bal, y_train_bal)
 
 meta = stack_model.named_steps["model"].final_estimator_
 weights = pd.Series(
@@ -994,12 +1221,72 @@ print("\nLearned meta-learner weights:")
 print(weights.to_string())
 print("intercept:", round(float(meta.intercept_[0]), 3))
 
-# %% [markdown]
-# **Meta-Learner Weight Interpretation:** The learned coefficients assign nearly equal primary trust to the two ensemble learners (`random_forest = 4.370`, `gradient_boosting = 4.231`) and roughly half that weight to the single regularized tree (`decision_tree = 1.904`), anchored by an intercept of `-5.394`. Note that when all three base models output $p = 0.50$, the linear score is $(4.231 + 4.370 + 1.904) \times 0.50 - 5.394 = -0.1415$ ($\sigma(-0.1415) \approx 0.465$), meaning the meta-learner requires slightly stronger consensus than a bare 50/50 split before approving an application.
+# %% id="f6a10001"
+# Figure 10: Two-Stage Tuning & Stacking Architecture Process (Level-0 CV Lift -> Level-1 Meta Weights)
+fig, ax = plt.subplots(1, 2, figsize=(13.6, 4.9), gridspec_kw={"width_ratios": [1.15, 1.0], "wspace": 0.32})
+
+# Left Panel: Level-0 GridSearchCV Before vs. After CV F1
+y_idx = np.arange(len(top3))
+bar_h = 0.34
+f1_before = [float(tune_table.loc[m, "CV F1 before"]) for m in top3]
+f1_after  = [float(tune_table.loc[m, "CV F1 after tuning"]) for m in top3]
+f1_deltas = [float(tune_table.loc[m, "Delta F1"]) for m in top3]
+
+ax[0].barh(y_idx + bar_h / 2, f1_before, height=bar_h, color="#94a3b8", edgecolor="white", linewidth=1.0, label="Default (5-Fold CV F1)")
+ax[0].barh(y_idx - bar_h / 2, f1_after, height=bar_h, color=PALETTE_PRIMARY, edgecolor="white", linewidth=1.0, label="Tuned via GridSearchCV")
+
+x_lo = max(0.95, np.floor((min(f1_before) - 0.006) * 200) / 200)
+x_hi = min(1.00, max(f1_after) + 0.011)
+for yi, b_val, a_val, d_val in zip(y_idx, f1_before, f1_after, f1_deltas):
+    ax[0].text(b_val + 0.0005, yi + bar_h / 2, f"{b_val:.4f}", va="center", ha="left", fontsize=8.4, color="#475569")
+    ax[0].text(
+        a_val + 0.0005, yi - bar_h / 2, f"{a_val:.4f} ({d_val:+.4f})",
+        va="center", ha="left", fontsize=8.6, fontweight="bold",
+        color=PALETTE_APPROVED if d_val > 0 else PALETTE_SLATE,
+    )
+
+ax[0].set_yticks(y_idx)
+ax[0].set_yticklabels(top3, fontsize=9.5, fontweight="semibold")
+ax[0].invert_yaxis()
+ax[0].set_xlim(x_lo, x_hi)
+ax[0].set_xlabel("5-Fold BalancedStratifiedKFold CV F1")
+ax[0].set_title("Stage 1 (Level-0): GridSearchCV Tuning Lift", pad=10)
+ax[0].legend(loc="lower right", frameon=True, fontsize=8.5)
+
+# Right Panel: Level-1 LogisticRegression Meta-Learner Weights
+w_sorted = weights.sort_values(ascending=True)
+w_labels = [n.replace("_", " ").title() for n in w_sorted.index]
+w_colors = [PALETTE_TEAL, PALETTE_ACCENT, PALETTE_APPROVED][:len(w_sorted)]
+bars_w = ax[1].barh(w_labels, w_sorted.values, height=0.50, color=w_colors, edgecolor="#1e293b", linewidth=0.6)
+for idx_w, val_w in enumerate(w_sorted.values):
+    ax[1].text(val_w + 0.10, idx_w, f"{val_w:+.3f}", va="center", ha="left", fontsize=9.5, fontweight="bold", color="#0f172a")
+
+intercept_val = float(meta.intercept_[0])
+p_mid = 1.0 / (1.0 + np.exp(-(float(w_sorted.sum()) * 0.5 + intercept_val)))
+ax[1].text(
+    0.97, 0.10,
+    f"Meta-Learner: LogisticRegression\n"
+    f"Fitted on 5-fold OOF probs (50/50)\n"
+    f"Intercept b = {intercept_val:+.3f}\n"
+    f"P(Approved | base=0.50) = {p_mid:.3f}",
+    transform=ax[1].transAxes, ha="right", va="bottom", fontsize=8.3,
+    bbox=dict(boxstyle="round,pad=0.45", facecolor="#f8fafc", edgecolor="#cbd5e1", linewidth=1.0),
+)
+ax[1].set_xlim(0, float(w_sorted.max()) * 1.28)
+ax[1].set_xlabel("Learned Logistic Meta-Learner Coefficient (w)")
+ax[1].set_title("Stage 2 (Level-1): Stacking Meta-Learner Weights", pad=10)
+
+fig.suptitle("Two-Stage Modeling Process: Base Tuning → OOF Stacking Combination", y=1.02, fontsize=13, fontweight="bold")
+plt.tight_layout()
+plt.savefig(IMAGE_DIR / "10_tuning_and_stacking_process.png", dpi=150, bbox_inches="tight")
+plt.show()
+
+# %% [markdown] id="73a75355"
+# **Meta-Learner Weight Interpretation:** Trained on 50/50 out-of-fold probabilities, the meta-learner assigns its largest weight to `random_forest = 4.699`, followed by `gradient_boosting = 3.091` and the single pruned tree (`decision_tree = 2.044`), anchored by an intercept of `-4.763`. When all three base models output $p = 0.50$, the linear score is $(2.044 + 3.091 + 4.699) \times 0.50 - 4.763 = +0.154$ ($\sigma(+0.154) \approx 0.538$), keeping the ensemble decision boundary centered close to `0.50` while leveraging Random Forest's strong probability calibration.
 #
 # ### 6.3 Inference Walkthrough: Base Probabilities to Final Decision
 
-# %%
+# %% colab={"background_save": true} id="b513761d"
 Xs = X_test.iloc[:5]
 Z  = stack_model.named_steps["pre"].transform(Xs)
 base_probs = np.column_stack(
@@ -1020,13 +1307,13 @@ display(style_table(
     cmap="RdYlGn",
 ))
 
-# %% [markdown]
-# **Walkthrough Insight:** On clear applications (`3176`, `477`, `4023`, `134`), all three base models agree decisively and the meta-learner outputs sharp probabilities (`0.005–0.006` for rejections; `0.993–0.994` for approvals). Application `2856` previews an instructive false positive examined in Section 7.2: despite strong agreement across all three learners (`0.998`, `0.940`, `1.000` → `0.992`) driven by a high `cibil_score` of `674`, the ground-truth outcome was `Rejected` alongside a high loan-to-income ratio (`3.78`).
+# %% [markdown] id="c11cb94f"
+# **Walkthrough Insight:** On clear applications (`3176`, `477`, `4023`, `134`), all three base models agree decisively and the meta-learner outputs sharp probabilities (`0.009–0.010` for rejections; `0.992–0.994` for approvals). Application `2856` previews an instructive false positive examined in Section 7.2: despite strong agreement across all three learners (`1.000`, `0.996`, `0.950` → `0.992`) driven by a high `cibil_score` of `674`, the ground-truth outcome was `Rejected` alongside a high loan-to-income ratio (`3.78`).
 #
 # ### 6.4 Tuned Individual Models vs. Stacking Meta-Classifier
 
-# %%
-compare_models = {f"{n} (tuned)": tuned[n].best_estimator_ for n in top3}
+# %% colab={"background_save": true} id="411fac43"
+compare_models = {f"{n} (tuned)": tuned_estimators[n] for n in top3}
 compare_models["Meta-Classifier (Stacking)"] = stack_model
 
 cv_rows, cv_fmt_rows, test_rows = {}, {}, {}
@@ -1062,7 +1349,7 @@ test_compare   = pd.DataFrame(test_rows).T.round(4)
 print("5-fold cross-validation on training set (model selection basis):")
 display(style_table(cv_compare_fmt, caption="Tuned Models vs. Stacking Meta-Classifier: 5-Fold CV"))
 
-# %%
+# %% colab={"background_save": true} id="53d38543"
 print("Held-out test set verification (evaluated once after fitting):")
 best_single_f1 = test_compare.drop(index="Meta-Classifier (Stacking)")["F1"].max()
 stack_f1       = test_compare.loc["Meta-Classifier (Stacking)", "F1"]
@@ -1076,7 +1363,7 @@ display(style_table(
     cmap="Greens",
 ))
 
-# %%
+# %% colab={"background_save": true} id="ciL6y4MKrfO1"
 meta_metrics = ["Accuracy", "Precision", "Recall", "F1", "ROC-AUC", "PR-AUC"]
 meta_colors  = [PALETTE_PRIMARY, PALETTE_TEAL, PALETTE_AMBER, PALETTE_APPROVED, PALETTE_ACCENT, "#ec4899"]
 meta_models  = list(test_compare.sort_values("F1", ascending=False).index)
@@ -1121,10 +1408,10 @@ fig.legend(
     ncol=len(meta_metrics), frameon=True, title="Metrics (Top Model Outlined)",
 )
 fig.subplots_adjust(top=0.90, bottom=0.14)
-plt.savefig(IMAGE_DIR / "08_meta_comparison_3d.png", dpi=150, bbox_inches="tight", pad_inches=0.2)
+plt.savefig(IMAGE_DIR / "11_meta_comparison_3d.png", dpi=150, bbox_inches="tight", pad_inches=0.2)
 plt.show()
 
-# %%
+# %% colab={"background_save": true} id="VDOI7-vNrqm-"
 df_plot   = test_compare.loc[meta_models, meta_metrics].astype(float)
 col_min   = df_plot.min(axis=0)
 col_ptp   = (df_plot.max(axis=0) - col_min).replace(0, 1.0)
@@ -1152,6 +1439,7 @@ ax.set_yticks(range(len(meta_models)))
 ax.set_yticklabels(meta_models, fontsize=10)
 ax.set_xticks(np.arange(-0.5, len(meta_metrics), 1), minor=True)
 ax.set_yticks(np.arange(-0.5, len(meta_models), 1), minor=True)
+ax.grid(False, which="major")
 ax.grid(which="minor", color="white", linestyle="-", linewidth=2.5)
 ax.tick_params(which="minor", length=0)
 for spine in ax.spines.values():
@@ -1167,14 +1455,186 @@ cbar.outline.set_visible(False)
 ax.set_title("Held-Out Test Comparison by Metric (Bold* = Column Best)",
              pad=28, fontsize=11.5, fontweight="bold")
 plt.tight_layout()
-plt.savefig(IMAGE_DIR / "08_meta_comparison_2d.png", dpi=150, bbox_inches="tight")
+plt.savefig(IMAGE_DIR / "12_meta_comparison_2d.png", dpi=150, bbox_inches="tight")
 plt.show()
 
-# %% [markdown]
-# **Model Selection Findings:**
-# - **Cross-Validation Stability:** On 5-fold CV, `Gradient Boosting (tuned)` (`0.9890 ± 0.0016` F1) and `Meta-Classifier (Stacking)` (`0.9887 ± 0.0016` F1) are statistically tied within `0.0003` with identical low fold variance (`± 0.0016`), while Stacking achieves the highest CV Recall (`0.9915 ± 0.0035`) and tighter Precision variance (`± 0.0050` vs. `± 0.0066`).
-# - **Held-Out Generalization Winner:** On the unseen 854-row test set, `Meta-Classifier (Stacking)` places **first or tied-first on all six evaluation metrics**: `Accuracy = 0.9871`, `Precision = 0.9851`, `Recall = 0.9944`, `F1 = 0.9897` (`+0.0009` over the best single tuned model, `Decision Tree (tuned)` at `0.9888`), `ROC-AUC = 0.9989`, and `PR-AUC = 0.9993`. Notably, while `Decision Tree (tuned)` matches Stacking's Recall at the `0.50` threshold, its probability ranking quality drops significantly (`ROC-AUC = 0.9902`, `PR-AUC = 0.9884`) compared to Stacking (`0.9989` / `0.9993`).
-# - **Adoption Decision:** Because the stacking ensemble delivers top held-out accuracy, superior probability ranking, and reduced single-model variance by blending boosted, bagged, and pruned trees, we adopt it as our final production classifier.
+# %% [markdown] id="c1a5b201"
+# ### 6.5 Impact of Class Balancing: 62/37 Imbalanced vs. 50/50 Balanced
+#
+# To quantify the exact trade-off of training on 50/50 randomly undersampled data instead of the raw 62.2% / 37.8% split, we fit an identical reference stacking pipeline on the original imbalanced `X_train` (`3,415` rows) and evaluate both models side-by-side on the **same untouched 854-row held-out test set**.
+
+# %% id="c1a5b202"
+imbalanced_stack_model = clone(stack_model)
+imbalanced_stack_model.fit(X_train, y_train)
+
+balance_rows = []
+for label, mdl, n_tr, split_desc in [
+    ("62/37 Imbalanced (Baseline)", imbalanced_stack_model, len(y_train), "62.2% / 37.8%"),
+    ("50/50 Balanced (Undersampled)", stack_model, len(y_train_bal), "50.0% / 50.0%"),
+]:
+    pred_i = mdl.predict(X_test)
+    prob_i = mdl.predict_proba(X_test)[:, 1]
+    tn_i, fp_i, fn_i, tp_i = confusion_matrix(y_test, pred_i).ravel()
+    balance_rows.append({
+        "Training Regime": label,
+        "Train Rows": n_tr,
+        "Train Split": split_desc,
+        "Accuracy": accuracy_score(y_test, pred_i),
+        "Precision": precision_score(y_test, pred_i),
+        "Recall": recall_score(y_test, pred_i),
+        "F1": f1_score(y_test, pred_i),
+        "ROC-AUC": roc_auc_score(y_test, prob_i),
+        "PR-AUC": average_precision_score(y_test, prob_i),
+        "FP": int(fp_i),
+        "FN": int(fn_i),
+        "FPR": fp_i / (fp_i + tn_i),
+        "FNR": fn_i / (fn_i + tp_i),
+    })
+
+balancing_comparison = pd.DataFrame(balance_rows).set_index("Training Regime")
+delta_metrics = ["Accuracy", "Precision", "Recall", "F1", "ROC-AUC", "PR-AUC", "FP", "FN", "FPR", "FNR"]
+delta_row = {
+    "Train Rows": int(balancing_comparison.iloc[1]["Train Rows"] - balancing_comparison.iloc[0]["Train Rows"]),
+    "Train Split": "-",
+    **{
+        m: (
+            int(balancing_comparison.iloc[1][m] - balancing_comparison.iloc[0][m])
+            if m in ("FP", "FN")
+            else float(balancing_comparison.iloc[1][m] - balancing_comparison.iloc[0][m])
+        )
+        for m in delta_metrics
+    },
+}
+balancing_comparison_display = pd.concat([
+    balancing_comparison,
+    pd.DataFrame([delta_row], index=["Delta (50/50 - 62/37)"]),
+])
+display(style_table(
+    balancing_comparison_display,
+    caption="Before vs. After Class Balancing on Identical Held-Out Test Set (n=854)",
+    precision=4,
+))
+
+# %% id="f6b13001"
+# Figure 13: 3D Metric Comparison — 62/37 Imbalanced vs. 50/50 Balanced (echoing Figures 09 & 11)
+bal_metrics = ["Accuracy", "Precision", "Recall", "F1", "ROC-AUC", "PR-AUC"]
+bal_colors  = [PALETTE_PRIMARY, PALETTE_TEAL, PALETTE_AMBER, PALETTE_APPROVED, PALETTE_ACCENT, "#ec4899"]
+bal_regimes = list(balancing_comparison.index)
+
+z_min_bal   = float(balancing_comparison[bal_metrics].min().min())
+z_floor_bal = np.floor((z_min_bal - 0.006) * 200) / 200
+
+fig = plt.figure(figsize=(11.8, 6.8))
+ax = fig.add_subplot(111, projection="3d")
+ax.set_box_aspect((1.05, 1.75, 0.85))
+
+for ri, reg in enumerate(bal_regimes):
+    is_balanced = (ri == 1)
+    for ki, met in enumerate(bal_metrics):
+        val = float(balancing_comparison.loc[reg, met])
+        dz  = max(val - z_floor_bal, 0.001)
+        ax.bar3d(
+            ri - 0.18, ki - 0.20, z_floor_bal, 0.36, 0.40, dz,
+            color=bal_colors[ki],
+            alpha=0.95 if is_balanced else 0.68,
+            edgecolor="#0f172a" if is_balanced else "white",
+            linewidth=1.0 if is_balanced else 0.45,
+            shade=True,
+        )
+
+x_bal_labels = [
+    f"{reg.split(' (')[0]}\n(n={int(balancing_comparison.loc[reg, 'Train Rows']):,})"
+    for reg in bal_regimes
+]
+ax.set_xticks(range(len(bal_regimes)))
+ax.set_xticklabels(x_bal_labels, rotation=16, ha="right", fontsize=9.0, fontweight="semibold")
+ax.set_yticks(range(len(bal_metrics)))
+ax.set_yticklabels(bal_metrics, fontsize=9.2)
+ax.tick_params(axis="x", pad=8)
+ax.tick_params(axis="y", pad=4)
+ax.tick_params(axis="z", pad=5)
+ax.set_zlim(z_floor_bal, 1.002)
+ax.zaxis.set_major_formatter(plt.FormatStrFormatter("%.3f"))
+ax.set_zlabel("Held-Out Test Score", labelpad=10, fontweight="bold")
+ax.set_title("Impact of 50/50 Undersampling Across Test Metrics (Identical n=854 Test Set)", pad=16, fontweight="bold")
+style_3d_axis(ax, elev=26, azim=-48)
+
+legend_handles = [Patch(facecolor=c, edgecolor="white", label=m) for m, c in zip(bal_metrics, bal_colors)]
+fig.legend(
+    handles=legend_handles, loc="lower center", bbox_to_anchor=(0.5, 0.02),
+    ncol=len(bal_metrics), frameon=True, title="Metrics (50/50 Balanced Model Outlined)",
+)
+fig.subplots_adjust(top=0.90, bottom=0.14)
+plt.savefig(IMAGE_DIR / "13_balancing_comparison_3d.png", dpi=150, bbox_inches="tight", pad_inches=0.2)
+plt.show()
+
+# %% id="f6b14001"
+# Figure 14: 2D Error Count & Rate Trade-Off (62/37 Imbalanced vs. 50/50 Balanced)
+imb_row = balancing_comparison.iloc[0]
+bal_row = balancing_comparison.iloc[1]
+
+fig, ax = plt.subplots(1, 2, figsize=(12.4, 4.7))
+x_err = np.arange(2)
+bw = 0.34
+
+# Left panel: False Positives vs. False Negatives (Counts)
+imb_cnt = [int(imb_row["FP"]), int(imb_row["FN"])]
+bal_cnt = [int(bal_row["FP"]), int(bal_row["FN"])]
+ax[0].bar(x_err - bw / 2, imb_cnt, width=bw, color="#94a3b8", edgecolor="white", linewidth=1.2, label="62/37 Imbalanced (3,415 train)")
+ax[0].bar(x_err + bw / 2, bal_cnt, width=bw, color=PALETTE_PRIMARY, edgecolor="white", linewidth=1.2, label="50/50 Balanced (2,580 train)")
+
+for xi, (ic, bc) in enumerate(zip(imb_cnt, bal_cnt)):
+    ax[0].text(xi - bw / 2, ic + 0.22, f"{ic}", ha="center", va="bottom", fontsize=9.5, fontweight="semibold", color="#475569")
+    delta_c = bc - ic
+    d_col = PALETTE_APPROVED if (xi == 0 and delta_c < 0) else PALETTE_AMBER
+    ax[0].text(xi + bw / 2, bc + 0.22, f"{bc} ({delta_c:+d})", ha="center", va="bottom", fontsize=9.5, fontweight="bold", color=d_col)
+
+ax[0].set_xticks(x_err)
+ax[0].set_xticklabels(["False Positives (FP)\nDefault Risk", "False Negatives (FN)\nLost Qualified Loans"], fontsize=9.2)
+ax[0].set_ylim(0, max(max(imb_cnt), max(bal_cnt)) + 2.6)
+ax[0].set_ylabel("Misclassified Applications (out of 854)")
+ax[0].set_title("Test Error Counts: FP vs. FN Trade-Off", pad=10)
+ax[0].legend(loc="upper left", frameon=True, fontsize=8.5)
+
+# Right panel: Error Rates (FPR vs. FNR %) showing symmetry improvement
+imb_rate = [float(imb_row["FPR"]) * 100, float(imb_row["FNR"]) * 100]
+bal_rate = [float(bal_row["FPR"]) * 100, float(bal_row["FNR"]) * 100]
+ax[1].bar(x_err - bw / 2, imb_rate, width=bw, color="#94a3b8", edgecolor="white", linewidth=1.2, label="62/37 Imbalanced")
+ax[1].bar(x_err + bw / 2, bal_rate, width=bw, color=PALETTE_PRIMARY, edgecolor="white", linewidth=1.2, label="50/50 Balanced")
+
+for xi, (ir, br) in enumerate(zip(imb_rate, bal_rate)):
+    ax[1].text(xi - bw / 2, ir + 0.08, f"{ir:.2f}%", ha="center", va="bottom", fontsize=9.2, fontweight="semibold", color="#475569")
+    ax[1].text(xi + bw / 2, br + 0.08, f"{br:.2f}%", ha="center", va="bottom", fontsize=9.2, fontweight="bold", color="#0f172a")
+
+gap_imb = abs(imb_rate[0] - imb_rate[1])
+gap_bal = abs(bal_rate[0] - bal_rate[1])
+ax[1].text(
+    0.97, 0.94,
+    f"|FPR - FNR| asymmetry:\n"
+    f"  62/37: {gap_imb:.2f} pp\n"
+    f"  50/50: {gap_bal:.2f} pp\n"
+    f"Precision: {imb_row['Precision']:.4f} -> {bal_row['Precision']:.4f}",
+    transform=ax[1].transAxes, ha="right", va="top", fontsize=8.5,
+    bbox=dict(boxstyle="round,pad=0.45", facecolor="#f8fafc", edgecolor="#cbd5e1", linewidth=1.0),
+)
+ax[1].set_xticks(x_err)
+ax[1].set_xticklabels(["False Positive Rate (FPR)\nFP / Actual Rejected", "False Negative Rate (FNR)\nFN / Actual Approved"], fontsize=9.2)
+ax[1].set_ylim(0, max(max(imb_rate), max(bal_rate)) + 1.05)
+ax[1].set_ylabel("Error Rate (%)")
+ax[1].set_title("Class Error Rates: Symmetric FPR / FNR Balance", pad=10)
+ax[1].legend(loc="upper left", frameon=True, fontsize=8.5)
+
+fig.suptitle("62/37 Imbalanced vs. 50/50 Balanced Error Trade-Off (Held-Out Test Set, n=854)", y=1.02, fontsize=12.8, fontweight="bold")
+plt.tight_layout()
+plt.savefig(IMAGE_DIR / "14_balancing_errors_2d.png", dpi=150, bbox_inches="tight")
+plt.show()
+
+# %% [markdown] id="2a0728ba"
+# **Model Selection & Class-Balancing Findings:**
+# - **Cross-Validation Winner:** Under leak-free 5-fold `BalancedStratifiedKFold` CV (50/50 train folds, 62.2/37.8 validation folds), `Meta-Classifier (Stacking)` places **#1 overall** (`CV Accuracy = 0.9789 ± 0.0042`, `CV F1 = 0.9829 ± 0.0035`, `CV ROC-AUC = 0.9975 ± 0.0013`) with the lowest F1 fold variance of any model, surpassing `Gradient Boosting (tuned)` (`0.9815 ± 0.0049`), `Decision Tree (tuned)` (`0.9809 ± 0.0040`), and `Random Forest (tuned)` (`0.9763 ± 0.0051`).
+# - **Held-Out Generalization:** On the untouched 854-row test set, `Meta-Classifier (Stacking)` achieves the **best probability ranking across all models** (`ROC-AUC = 0.9987`, `PR-AUC = 0.9992`), alongside `Accuracy = 0.9813`, `Precision = 0.9868`, `Recall = 0.9831`, and `F1 = 0.9849` (within `0.0009` — a single applicant out of 854 — of `Gradient Boosting (tuned)` at `0.9858`).
+# - **62/37 vs. 50/50 Trade-Off:** Comparing identical stacking architectures on the same 854-row test set shows the expected prior shift from 50/50 undersampling (`2,580` vs. `3,415` training rows): **Precision increases (`0.9851` → `0.9868`, `+0.0017`)** and **False Positives drop (`8` → `7`, `FPR` `2.48%` → `2.17%`)**, while Recall moves from `0.9944` to `0.9831` (`FN` `3` → `9`, `FNR` `0.56%` → `1.69%`). Ranking power remains virtually unchanged (`ROC-AUC` `0.9988` → `0.9987`, `PR-AUC` `0.9993` → `0.9992`), confirming that balanced training removes majority-class approval skew without degrading discrimination.
+# - **Adoption Decision:** Because the balanced stacking ensemble wins 5-fold CV, delivers top held-out ROC-AUC and PR-AUC, lowers false-positive credit risk, and blends boosted, bagged, and pruned trees inside one pure scikit-learn `Pipeline`, we adopt it as our production `v1.1.0` classifier.
 #
 # ---
 #
@@ -1191,23 +1651,25 @@ plt.show()
 # - **ROC-AUC** integrates $\text{TPR}$ against $\text{FPR}$ across every decision threshold (`0.50` = random ranking, `1.00` = perfect separation).
 # - **PR-AUC (Average Precision)** integrates $\text{Precision}$ against $\text{Recall}$, providing a stricter check on positive-class (`Approved`) trustworthiness under class imbalance (no-skill baseline = positive prevalence, `0.62`).
 
-# %%
+# %% colab={"background_save": true} id="7db2f741"
 final_model = stack_model
 final_name  = "Meta-Classifier (Stacking: " + " + ".join(top3) + " -> LogReg)"
 y_pred = final_model.predict(X_test)
 y_prob = final_model.predict_proba(X_test)[:, 1]
 
 metrics = {
-    "model":     final_name,
-    "accuracy":  accuracy_score(y_test, y_pred),
-    "precision": precision_score(y_test, y_pred),
-    "recall":    recall_score(y_test, y_pred),
-    "f1":        f1_score(y_test, y_pred),
-    "roc_auc":   roc_auc_score(y_test, y_prob),
-    "pr_auc":    average_precision_score(y_test, y_prob),
+    "model":             final_name,
+    "training_strategy": "random_undersampling_50_50",
+    "accuracy":          accuracy_score(y_test, y_pred),
+    "precision":         precision_score(y_test, y_pred),
+    "recall":            recall_score(y_test, y_pred),
+    "f1":                f1_score(y_test, y_pred),
+    "roc_auc":           roc_auc_score(y_test, y_prob),
+    "pr_auc":            average_precision_score(y_test, y_prob),
 }
 print("Final model:", metrics["model"])
-print(pd.Series({k: v for k, v in metrics.items() if k != "model"}).round(4).to_string())
+print("Training   :", metrics["training_strategy"])
+print(pd.Series({k: v for k, v in metrics.items() if isinstance(v, (float, np.floating))}).round(4).to_string())
 print()
 print(classification_report(y_test, y_pred, target_names=["Rejected", "Approved"], digits=4))
 
@@ -1215,7 +1677,7 @@ tn, fp, fn, tp = confusion_matrix(y_test, y_pred).ravel()
 print(f"TN={tn}  FP={fp}  FN={fn}  TP={tp}")
 print(f"False Positive Rate (FPR): {fp / (fp + tn):.4f}  |  False Negative Rate (FNR): {fn / (fn + tp):.4f}")
 
-# %%
+# %% colab={"background_save": true} id="045f59c7"
 cm_mat = confusion_matrix(y_test, y_pred)
 cm_pct = cm_mat / cm_mat.sum(axis=1, keepdims=True)
 cm_tags = [["TN", "FP"], ["FN", "TP"]]
@@ -1241,10 +1703,10 @@ ax.set_xlabel("Predicted label", labelpad=8)
 ax.set_ylabel("True label", labelpad=8)
 ax.set_title("Test Set Confusion Matrix (Counts and Row %)", pad=12, fontweight="bold")
 plt.tight_layout()
-plt.savefig(IMAGE_DIR / "09a_confusion_matrix.png", dpi=150, bbox_inches="tight")
+plt.savefig(IMAGE_DIR / "15_confusion_matrix.png", dpi=150, bbox_inches="tight")
 plt.show()
 
-# %%
+# %% colab={"background_save": true} id="CoOf45fithq7"
 fpr_arr, tpr_arr, _  = roc_curve(y_test, y_prob)
 prec_arr, rec_arr, _ = precision_recall_curve(y_test, y_prob)
 
@@ -1285,20 +1747,20 @@ ax[1].legend(loc="lower left", frameon=True)
 ax[1].set_title("Precision-Recall Curve (Test Set)", fontweight="bold")
 
 plt.tight_layout()
-plt.savefig(IMAGE_DIR / "09b_roc_pr_curves.png", dpi=150, bbox_inches="tight")
+plt.savefig(IMAGE_DIR / "16_roc_pr_curves.png", dpi=150, bbox_inches="tight")
 plt.show()
 
-# %% [markdown]
+# %% [markdown] id="56778e29"
 # **Evaluation Findings & Business Risk Interpretation:**
-# - **Overall Accuracy & Error Profile:** Across 854 unseen applications, the stacking ensemble correctly classifies **843 applicants (98.71%)** with only **11 total errors**: **315 True Negatives** (97.5% of rejections caught), **528 True Positives** (99.4% of qualified approvals captured), **8 False Positives** (`FPR = 2.48%`), and **3 False Negatives** (`FNR = 0.56%`).
-# - **Asymmetric Risk Balance:** At the default `0.50` threshold, recall (`0.9944`) slightly exceeds precision (`0.9851`), reflecting the 62.2% majority approval prior. In credit underwriting, approving 8 bad loans carries substantially higher financial exposure than rejecting 3 good applicants.
-# - **Near-Ideal Ranking Power:** Both `ROC-AUC = 0.9989` and `PR-AUC = 0.9993` sit at the upper corner of their respective plots, proving that the model separates high-risk from low-risk applicants cleanly across the entire probability spectrum and supports custom risk-tier cutoffs (such as auto-approve, manual review, and auto-reject bands).
+# - **Overall Accuracy & Balanced Error Profile:** Across 854 unseen applications at the real-world `62.2% / 37.8%` prior, the 50/50-trained stacking ensemble correctly classifies **838 applicants (98.13%)** with **16 total errors**: **316 True Negatives** (97.8% of rejections caught), **522 True Positives** (98.3% of qualified approvals captured), **7 False Positives** (`FPR = 2.17%`), and **9 False Negatives** (`FNR = 1.69%`).
+# - **Asymmetric Risk Alignment:** Unlike the 62/37 baseline (where majority-class bias pushed recall to `0.9944` above precision `0.9851` with `8` FP vs. `3` FN), 50/50 balanced training raises precision (`0.9868`) above recall (`0.9831`) and trims False Positives (`7` vs. `8`) while balancing class error rates (`FPR = 2.17%` vs. `FNR = 1.69%`, macro F1 = `0.9801`).
+# - **Near-Ideal Ranking Power:** Both `ROC-AUC = 0.9987` and `PR-AUC = 0.9992` remain pinned to the upper corner of their respective plots, proving that balanced training preserves full probability separation across custom underwriting risk tiers (auto-approve, manual review, auto-reject).
 #
 # ### 7.2 Error Analysis: Inspecting False Positives & Decision Boundary
 #
-# Because false positives represent direct credit default exposure, we audit all 8 wrongly approved test applicants (`actual = Rejected`, `predicted = Approved`), compare their median financial profile against correctly rejected applications (`TN`), and project all test errors onto the model's 3D and 2D approval probability surfaces over (`cibil_score`, `loan_term`).
+# Because false positives represent direct credit default exposure, we audit all 7 wrongly approved test applicants (`actual = Rejected`, `predicted = Approved`), compare their median financial profile against correctly rejected applications (`TN`), and project all test errors onto the model's 3D and 2D approval probability surfaces over (`cibil_score`, `loan_term`).
 
-# %%
+# %% colab={"background_save": true} id="df61befe"
 fp_mask = (y_test == 0) & (y_pred == 1)
 fn_mask = (y_test == 1) & (y_pred == 0)
 tn_mask = (y_test == 0) & (y_pred == 0)
@@ -1320,7 +1782,7 @@ if fp_mask.any():
 else:
     print("Zero false positives on the held-out test set.")
 
-# %%
+# %% colab={"background_save": true} id="f9b48cdd"
 if fp_mask.any():
     tn_cases = X_test.loc[tn_mask].copy()
     tn_cases["loan_to_income"] = (tn_cases["loan_amount"] / tn_cases["income_annum"].replace(0, np.nan)).round(2)
@@ -1334,14 +1796,14 @@ if fp_mask.any():
         precision=2,
     ))
 
-# %%
+# %% colab={"background_save": true} id="Zf6QtywPpyY3"
 # Evaluate stacking approval probabilities across a (cibil_score, loan_term) grid
 cibil_grid = np.linspace(df["cibil_score"].min(), df["cibil_score"].max(), 35)
 term_grid  = np.linspace(df["loan_term"].min(), df["loan_term"].max(), 19)
 CC, TT     = np.meshgrid(cibil_grid, term_grid)
 
 template = {
-    col: X_train[col].mode().iloc[0] if col in cat_cols else float(X_train[col].median())
+    col: X_train_bal[col].mode().iloc[0] if col in cat_cols else float(X_train_bal[col].median())
     for col in features
 }
 grid_df = pd.DataFrame([template] * CC.size)[features]
@@ -1387,10 +1849,10 @@ if fp_mask.any() or fn_mask.any():
     ax.legend(loc="upper left", bbox_to_anchor=(0.02, 0.96), frameon=True)
 
 fig.subplots_adjust(left=0.04, right=0.94, top=0.92, bottom=0.06)
-plt.savefig(IMAGE_DIR / "10_3d_decision_surface.png", dpi=150, bbox_inches="tight")
+plt.savefig(IMAGE_DIR / "17_3d_decision_surface.png", dpi=150, bbox_inches="tight")
 plt.show()
 
-# %%
+# %% colab={"background_save": true} id="pShccHRHqITw"
 fig, ax = plt.subplots(figsize=(9.5, 6))
 
 cf = ax.contourf(CC, TT, ZZ, levels=np.linspace(0, 1, 21), cmap="viridis", alpha=0.88)
@@ -1419,15 +1881,15 @@ if fp_mask.any() or fn_mask.any():
     ax.legend(loc="upper right", frameon=True)
 
 plt.tight_layout()
-plt.savefig(IMAGE_DIR / "10_2d_decision_boundary.png", dpi=150, bbox_inches="tight")
+plt.savefig(IMAGE_DIR / "18_2d_decision_boundary.png", dpi=150, bbox_inches="tight")
 plt.show()
 
-# %% [markdown]
+# %% [markdown] id="de6ec8b5"
 # **Error Analysis Findings & Concrete Risk Mitigations:**
-# Inspecting the 8 False Positives reveals **two distinct, actionable failure regimes** rather than random noise:
-# 1. **High-CIBIL, High-Leverage Exceptions (3 of 8 cases: rows `2856`, `348`, `1950`):** These applicants have strong credit scores (`587–674`), causing the ensemble to assign `0.98–0.99` approval probability, yet all three request loans equal to **3.50× to 3.78× annual income** (well above the median rejected loan-to-income of `2.89×`) and two (`348`, `1950`) hold **zero residential assets**.
-# 2. **Sub-550 CIBIL, Short-Term Loans (5 of 8 cases: rows `1475`, `2962`, `1174`, `254`, `3101`):** These applicants have weak credit scores (`346–546`) paired with **2-year or 4-year maturities**, which shifts the median False Positive profile sharply relative to True Negatives: median **`loan_term = 4.0 years`** vs. **`12.0 years`** for True Negatives, and median **`cibil_score = 520`** vs. **`433`** for True Negatives. Both the 3D surface and 2D contour plot show the approval plateau extending leftward into the low-CIBIL, short-term corner (`loan_term <= 4`), where these 5 false positives cluster.
-# 3. **Threshold Calibration Implication:** Every False Positive received high model confidence (`0.73` to `0.99`, with 7 of 8 at `>= 0.90`). Raising the decision threshold slightly to `0.60–0.70` would therefore catch **zero** of these cases. Meaningful false-positive reduction requires **explicit ratio feature engineering** (`loan_to_income`, `total_assets_to_loan`) and **policy guardrails** routing sub-550 short-term applications and high-leverage (`> 3.5×` income) applications to manual underwriting review.
+# Inspecting the 7 False Positives reveals the same **two distinct, actionable failure regimes**:
+# 1. **High-CIBIL, High-Leverage Exceptions (3 of 7 cases: rows `2856`, `348`, `1950`):** These applicants have strong credit scores (`587–674`), causing the ensemble to assign `0.82–0.99` approval probability, yet all three request loans equal to **3.50× to 3.78× annual income** (well above the median rejected loan-to-income of `2.88×`) and two (`348`, `1950`) hold **zero residential assets**.
+# 2. **Sub-550 CIBIL, Short-Term Loans (4 of 7 cases: rows `1475`, `1174`, `2962`, `2643`):** These applicants have weak credit scores (`346–507`) paired with **2-year or 4-year maturities**, shifting the median False Positive profile sharply relative to True Negatives: median **`loan_term = 4.0 years`** vs. **`12.0 years`** for True Negatives, and median **`cibil_score = 507`** vs. **`432.5`** for True Negatives. Both the 3D surface and 2D contour plot show the approval plateau extending leftward into the low-CIBIL, short-term corner (`loan_term <= 4`), where these 4 false positives cluster.
+# 3. **Threshold Calibration Implication:** Six of the 7 False Positives received high model confidence (`0.82` to `0.99`), while row `2643` sits right at the decision boundary (`0.51`). Raising the production approval threshold to `0.60` (as configured in `backend-api`) immediately catches row `2643`, while eliminating the remaining 6 high-confidence exceptions requires **explicit ratio feature engineering** (`loan_to_income`, `total_assets_to_loan`) and **policy guardrails** routing sub-550 short-term applications and high-leverage (`> 3.5×` income) applications to manual underwriting review.
 #
 # ### 7.3 Feature Importance & Executive Summary Verification
 #
@@ -1437,7 +1899,7 @@ plt.show()
 #
 # A larger positive drop indicates stronger model reliance on feature $j$ (including all interaction effects through the stacking ensemble); values near zero indicate minimal marginal impact.
 
-# %%
+# %% id="75700504"
 perm = permutation_importance(
     final_model, X_test, y_test, n_repeats=10,
     random_state=RANDOM_STATE, scoring="f1", n_jobs=-1,
@@ -1463,10 +1925,10 @@ ax.set_xlim(min(0, imp_df["Mean F1 drop"].min() - 0.02),
 ax.set_title("Permutation Feature Importance on Test Set (F1 Drop)")
 ax.set_xlabel("Mean F1 drop (± 1 std across 10 repeats)")
 plt.tight_layout()
-plt.savefig(IMAGE_DIR / "11_feature_importance.png", dpi=150, bbox_inches="tight")
+plt.savefig(IMAGE_DIR / "19_feature_importance.png", dpi=150, bbox_inches="tight")
 plt.show()
 
-# %%
+# %% id="4488a74a"
 display(style_table(
     imp_df.sort_values("Mean F1 drop", ascending=False).round(4),
     caption="Permutation Feature Importance (Held-Out Test Set)",
@@ -1475,7 +1937,7 @@ display(style_table(
     cmap="Blues",
 ))
 
-# %%
+# %% id="fffc0e98"
 # Verify final computed metrics against headline benchmarks
 top_feature = imp_df["Mean F1 drop"].idxmax()
 print("=== Executive Summary Metric Verification ===")
@@ -1489,11 +1951,11 @@ print(f"Test F1               : {metrics['f1']:.4f}  (vs. best single tuned mode
 print(f"Test ROC-AUC / PR-AUC : {metrics['roc_auc']:.4f} / {metrics['pr_auc']:.4f}")
 print(f"Dominant predictor    : {top_feature} (mean F1 drop = {imp_df.loc[top_feature, 'Mean F1 drop']:.4f})")
 
-# %% [markdown]
+# %% [markdown] id="c13b1120"
 # **Feature Importance Findings:**
-# - **Credit Bureau Dominance:** Shuffling `cibil_score` collapses test F1 by **`0.3379 ± 0.0078`**, more than **8× larger** than the next predictor. While realistic for consumer credit scoring, this concentration creates an operational dependency: upstream bureau outages or stale credit scores will sharply degrade inference quality.
-# - **Proof of Learned Interactions:** `loan_term` (`0.0405 ± 0.0041`), `loan_amount` (`0.0219 ± 0.0038`), and `income_annum` (`0.0155 ± 0.0028`) rank #2 through #4. Crucially, `loan_amount` and `income_annum` had near-zero univariate relevance in Section 3.4 ($r = +0.0161$ and $-0.0152$, $\text{MI} \le 0.0039$), confirming that the stacking tree ensemble actively uses them together to evaluate repayment affordability.
-# - **Minimal Marginal Contribution of Demographics & Individual Assets:** `luxury_assets_value` (`0.0058`), `commercial_assets_value` (`0.0026`), `no_of_dependents` (`0.0016`), `bank_asset_value` (`0.0009`), `self_employed` (`0.0006`), `education` (`0.0004`), and `residential_assets_value` (`-0.0003 ± 0.0013`) contribute minimal individual F1 drop once core credit and affordability signals are present.
+# - **Credit Bureau Dominance:** Shuffling `cibil_score` collapses test F1 by **`0.3398 ± 0.0091`**, more than **10× larger** than the next predictor. While realistic for consumer credit scoring, this concentration creates an operational dependency: upstream bureau outages or stale credit scores will sharply degrade inference quality.
+# - **Proof of Learned Interactions:** `loan_term` (`0.0317 ± 0.0043`), `loan_amount` (`0.0165 ± 0.0040`), and `income_annum` (`0.0100 ± 0.0022`) rank #2 through #4. Crucially, `loan_amount` and `income_annum` had near-zero univariate relevance in Section 3.4 ($r = +0.0161$ and $-0.0152$, $\text{MI} \le 0.0039$), confirming that the balanced stacking ensemble actively uses them together to evaluate repayment affordability.
+# - **Minimal Marginal Contribution of Demographics & Individual Assets:** `luxury_assets_value` (`0.0026`), `education` (`0.0000`), `residential_assets_value` (`-0.0003`), `no_of_dependents` (`-0.0004`), `commercial_assets_value` (`-0.0006`), `self_employed` (`-0.0008`), and `bank_asset_value` (`-0.0013`) contribute negligible marginal F1 drop once core credit and affordability signals are present.
 #
 # ---
 #
@@ -1501,18 +1963,19 @@ print(f"Dominant predictor    : {top_feature} (mean F1 drop = {imp_df.loc[top_fe
 #
 # ### 8.1 Export Self-Contained Pipeline & Metadata
 #
-# We serialize one self-contained scikit-learn `Pipeline` (imputation, encoding, scaling, three tuned level-0 base learners, and the level-1 logistic meta-learner) via `joblib`. The FastAPI service on **AWS EC2** loads this artifact directly and scores raw JSON payloads with zero duplicated preprocessing code.
+# We serialize one self-contained pure scikit-learn `Pipeline` (imputation, encoding, scaling, three tuned level-0 base learners, and the level-1 logistic meta-learner) via `joblib`. The FastAPI service on **AWS EC2** loads this artifact directly and scores raw JSON payloads with zero duplicated preprocessing code or extra resampling dependencies.
 #
 # | File | Purpose |
 # |---|---|
 # | `model/loan_pipeline.joblib` | Single `.predict()` / `.predict_proba()` deployment artifact |
 # | `model/feature_order.json` | API schema contract defining exact input column ordering |
 # | `model/metrics.json` | Final evaluation metrics exposed by the API `/health` endpoint |
-# | `model/cv_results.csv` | Complete 5-fold CV benchmark table (including baseline and train scores) |
+# | `model/cv_results.csv` | Complete 5-fold balanced CV benchmark table (including baseline and train scores) |
 # | `model/model_comparison.csv` | Tuned models vs. stacking CV and held-out test comparison |
+# | `model/balancing_comparison.csv` | Before vs. after (62/37 vs. 50/50) held-out test set comparison |
 # | `model/requirements.txt` | Pinned library versions matching the training environment for EC2 |
 
-# %%
+# %% id="5ec4fb6b"
 joblib.dump(final_model, MODEL_DIR / "loan_pipeline.joblib")
 with open(MODEL_DIR / "metrics.json", "w") as f:
     json.dump(
@@ -1521,6 +1984,7 @@ with open(MODEL_DIR / "metrics.json", "w") as f:
     )
 cv_results.to_csv(MODEL_DIR / "cv_results.csv")
 cv_compare.join(test_compare, rsuffix=" (test)").to_csv(MODEL_DIR / "model_comparison.csv")
+balancing_comparison.to_csv(MODEL_DIR / "balancing_comparison.csv")
 with open(MODEL_DIR / "feature_order.json", "w") as f:
     json.dump(features, f)
 
@@ -1539,10 +2003,10 @@ with open(MODEL_DIR / "requirements.txt", "w") as f:
 print("Exported requirements.txt:")
 print(open(MODEL_DIR / "requirements.txt").read())
 
-# %% [markdown]
+# %% [markdown] id="3cb3b010"
 # ### 8.2 API Smoke Test: Reload & Score Complete and Partial Payloads
 
-# %%
+# %% id="d2c18d5b"
 loaded   = joblib.load(MODEL_DIR / "loan_pipeline.joblib")
 expected = json.load(open(MODEL_DIR / "feature_order.json"))
 
@@ -1574,20 +2038,20 @@ for label, payload in [("Complete payload", sample_payload), ("Missing-field pay
 
 print("Feature order expected by the model:", expected)
 
-# %% [markdown]
-# **Smoke Test Verification:** Reloading `loan_pipeline.joblib` produces `Approved` (`P = 0.9930`) on the complete applicant payload and smoothly imputes the missing `bank_asset_value` field (`Approved`, `P = 0.9922`), confirming production resilience against partial JSON requests.
+# %% [markdown] id="29b31bb2"
+# **Smoke Test Verification:** Reloading `loan_pipeline.joblib` produces `Approved` (`P = 0.9928`) on the complete applicant payload and smoothly imputes the missing `bank_asset_value` field (`Approved`, `P = 0.9921`), confirming production resilience against partial JSON requests.
 #
 # ### 8.3 Conclusions, Limitations & Next Steps
 #
 # **Key Strengths**
-# - **Leak-Free Production Pipeline:** Defensive imputation, encoding, scaling, three tuned base learners, and the stacking meta-learner live inside a single `3.79 MB` `.joblib` artifact, eliminating train/serve skew on AWS EC2.
-# - **Consistent Top Performance:** Every tree-based model beats the majority-class baseline (`F1 = 0.7671`) by over `21` percentage points, and the stacking ensemble achieves top held-out performance across every metric (`Accuracy = 98.71%`, `Precision = 98.51%`, `Recall = 99.44%`, `F1 = 0.9897`, `ROC-AUC = 0.9989`, `PR-AUC = 0.9993`).
-# - **Transparent Diagnostics:** Combining confusion-matrix error counts (`8` FP, `3` FN), 3D/2D decision boundary plots, and permutation importance (`cibil_score` F1 drop = `0.3379`) pinpoints both the model's primary underwriting logic and its exact edge-case failure modes.
+# - **Leak-Free Balanced Production Pipeline:** Training-only 50/50 random undersampling (`BalancedStratifiedKFold` + 2,580 balanced training rows) eliminates majority-class approval skew while keeping the serialized `1.87 MB` `.joblib` artifact 100% pure scikit-learn (`1.6.1`), eliminating train/serve skew on AWS EC2.
+# - **Consistent Top Performance & Lower Credit Risk:** Every tree-based model beats the stratified 50/50 baseline (`F1 = 0.5461`) by over `43` percentage points; the stacking ensemble wins 5-fold CV (`0.9829 F1`, `0.9975 ROC-AUC`), delivers top held-out ranking (`ROC-AUC = 0.9987`, `PR-AUC = 0.9992`), improves precision (`0.9868`), and reduces False Positives (`7` vs. `8` for 62/37) with balanced error rates (`FPR = 2.17%`, `FNR = 1.69%`).
+# - **Transparent Diagnostics:** Combining before/after balancing metrics, confusion-matrix error counts (`7` FP, `9` FN), 3D/2D decision boundary plots, and permutation importance (`cibil_score` F1 drop = `0.3398`) pinpoints both the model's primary underwriting logic and its exact edge-case failure modes.
 #
 # **Limitations**
-# - **Credit-Score Concentration:** Heavy reliance on `cibil_score` (`0.3379` F1 drop vs. `0.0405` for the runner-up) makes production performance sensitive to bureau data availability and score freshness.
-# - **High-Confidence False Positives:** All 8 test-set false positives scored between `0.73` and `0.99` (falling into sub-550 short-term loans and high loan-to-income exceptions), meaning simple probability threshold shifting alone cannot eliminate them without explicit ratio features or rule-based review triggers.
-# - **Test Sample Size:** On an 854-row held-out test set, a single applicant changes accuracy by `0.0012`, so third-decimal differences among top models lie within sampling variability.
+# - **Credit-Score Concentration:** Heavy reliance on `cibil_score` (`0.3398` F1 drop vs. `0.0317` for the runner-up) makes production performance sensitive to bureau data availability and score freshness.
+# - **High-Confidence False Positives:** Six of the 7 test-set false positives scored between `0.82` and `0.99` (falling into sub-550 short-term loans and high loan-to-income exceptions), meaning probability threshold tuning alone only catches the single borderline case (`0.51`) while explicit ratio features or rule-based review triggers are needed for the rest.
+# - **Undersampling Data Trade-Off & Test Sample Size:** Discarding `835` Approved training rows reduces training sample size from `3,415` to `2,580` (raising FN from `3` to `9` on the 854-row test set, where a single applicant changes accuracy by `0.0012`).
 #
 # **Recommended Next Steps**
 # - **Domain Ratio Engineering:** Add explicit ratios (`loan_to_income`, `total_assets_to_loan`, estimated annual debt service to income) directly inside a custom scikit-learn transformer to help separate high-CIBIL, high-leverage rejections.
@@ -1598,7 +2062,7 @@ print("Feature order expected by the model:", expected)
 #
 # ### 8.4 Appendix: Environment & File Manifest
 
-# %%
+# %% id="81208f4e"
 import sys
 import sklearn, pandas, numpy, scipy, matplotlib, seaborn, joblib
 
